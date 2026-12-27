@@ -151,6 +151,14 @@ pub fn setup(it: &mut Interp) {
             Ok(Value::Bool(r?))
         });
     }
+    // UA-fired events from queued tasks (`select` of text controls): trusted, bubbling
+    let g = it.global.clone();
+    it.def_method(&g, "__fireTrusted", 3, |it, c| {
+        let ty = it.arg_str(c, 1)?;
+        let ev = it.make_event(&ty, "Event", c.arg(2).truthy(), false, &[]);
+        it.dispatch_event_obj(&c.arg(0), &ev)?;
+        Ok(Value::Undefined)
+    });
     setup_mutation_observer(it);
 }
 

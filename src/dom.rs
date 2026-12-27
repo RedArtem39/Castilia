@@ -80,6 +80,10 @@ pub struct Document {
     pub ui: core::cell::Cell<UiState>,
     /// Scroll offsets of scroll containers (`overflow: auto|scroll|hidden`), applied by layout.
     pub scroll: alloc::collections::BTreeMap<NodeId, (f32, f32)>,
+    /// Dirty values of `<input>` / `<textarea>` (set by scripts or typing; see `forms`).
+    pub values: alloc::collections::BTreeMap<NodeId, alloc::string::String>,
+    /// Text selections of text controls: (start, end, direction) in UTF-16 units.
+    pub selections: alloc::collections::BTreeMap<NodeId, (u32, u32, u8)>,
 }
 
 impl Document {
@@ -150,6 +154,10 @@ impl Document {
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
         let kind = self.nodes[id].kind.clone();
         let copy = self.push(kind, None);
+        // cloning steps of form controls carry the dirty value along
+        if let Some(v) = self.values.get(&id).cloned() {
+            self.values.insert(copy, v);
+        }
         if deep {
             let kids = self.nodes[id].children.clone();
             for k in kids {
@@ -241,6 +249,13 @@ impl Document {
         true
     }
 
+    /// Removes an attribute without any bookkeeping (callers note the change).
+    pub fn remove_attribute_raw(&mut self, id: NodeId, name: &str) {
+        if let NodeKind::Element { attributes, .. } = &mut self.nodes[id].kind {
+            attributes.retain(|(k, _)| k != name);
+        }
+    }
+
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) -> bool {
         let Some(node) = self.nodes.get_mut(id) else {
             return false;
@@ -270,6 +285,8 @@ impl Document {
             free: Vec::new(),
             ui: core::cell::Cell::new(UiState::default()),
             scroll: alloc::collections::BTreeMap::new(),
+            values: alloc::collections::BTreeMap::new(),
+            selections: alloc::collections::BTreeMap::new(),
         };
         document.root = document.push(NodeKind::Document, None);
         let html = document.push(
@@ -301,6 +318,8 @@ impl Document {
         let id = match self.free.pop() {
             Some(id) => {
                 self.nodes[id] = node;
+                self.values.remove(&id);
+                self.selections.remove(&id);
                 id
             }
             None => {

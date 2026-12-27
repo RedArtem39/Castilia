@@ -13,6 +13,12 @@
     }
   }
   expose('DOMException', DOMException);
+  // `select` events of text controls fire from a queued task, once per pending change
+  hide(G, '__queueSelect', (el) => {
+    if (el.__selectPending) return;
+    hide(el, '__selectPending', true);
+    setTimeout(() => { el.__selectPending = false; G.__fireTrusted(el, 'select', true); }, 0);
+  });
 
   // ---- URL -------------------------------------------------------------
   const blobUrls = new Map();
@@ -417,6 +423,181 @@
       if (!d) continue;
       if (!Object.prototype.hasOwnProperty.call(EL, prop)) Object.defineProperty(EL, prop, d);
       delete HE[prop];
+    }
+  }
+
+  // ---- constraint validation (HTML "the constraint validation API") ----------------------
+  {
+    const custom = new WeakMap();
+    const TEXT = ['text', 'search', 'url', 'tel', 'email', 'password'];
+    const READONLY = TEXT.concat(['date', 'month', 'week', 'time', 'datetime-local', 'number']);
+    const REQUIRED = READONLY.concat(['checkbox', 'radio', 'file']);
+    const EMAIL = /^[a-zA-Z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+    const disabledByFieldset = (el) => {
+      for (let p = el.parentElement; p; p = p.parentElement) {
+        if (p.localName === 'fieldset' && p.hasAttribute('disabled')) {
+          const legend = Array.prototype.find.call(p.children, (c) => c.localName === 'legend');
+          if (!(legend && legend.contains(el))) return true;
+        }
+      }
+      return false;
+    };
+    const disabled = (el) => el.hasAttribute('disabled') || disabledByFieldset(el);
+    const barred = (el) => {
+      const tag = el.localName;
+      if (tag === 'output' || tag === 'fieldset' || tag === 'object') return true;
+      if (tag === 'input' && ['hidden', 'reset', 'button'].includes(el.type)) return true;
+      if (tag === 'button' && el.type !== 'submit') return true;
+      if (disabled(el)) return true;
+      if (tag === 'textarea' && el.hasAttribute('readonly')) return true;
+      if (tag === 'input' && el.hasAttribute('readonly') && READONLY.includes(el.type)) return true;
+      for (let p = el.parentElement; p; p = p.parentElement) if (p.localName === 'datalist') return true;
+      return false;
+    };
+    const mutable = (el) => !disabled(el) && !el.hasAttribute('readonly');
+    // the input value as a number in the type's units (ms for dates and times, months for month)
+    const toNumber = (type, v) => {
+      if (v === '' || v == null) return NaN;
+      switch (type) {
+        case 'number': case 'range': return /^-?(\d+|\d*\.\d+)([eE][-+]?\d+)?$/.test(v) ? Number(v) : NaN;
+        case 'date': { const m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(v); return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : NaN; }
+        case 'month': { const m = /^(\d{4,})-(\d\d)$/.exec(v); return m ? (+m[1] - 1970) * 12 + (+m[2] - 1) : NaN; }
+        case 'week': {
+          const m = /^(\d{4,})-W(\d\d)$/.exec(v); if (!m) return NaN;
+          const jan4 = Date.UTC(+m[1], 0, 4), dow = (new Date(jan4).getUTCDay() + 6) % 7;
+          return jan4 - dow * 86400000 + (+m[2] - 1) * 604800000;
+        }
+        case 'time': { const m = /^(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,3}))?)?$/.exec(v); return m ? ((+m[1] * 60 + +m[2]) * 60 + +(m[3] || 0)) * 1000 + +((m[4] || '0') + '00').slice(0, 3) : NaN; }
+        case 'datetime-local': {
+          const m = /^(\d{4,})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,3}))?)?$/.exec(v);
+          return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0), +((m[7] || '0') + '00').slice(0, 3)) : NaN;
+        }
+      }
+      return NaN;
+    };
+    // `v`-mode character classes reserve ( ) { } / | as syntax characters
+    const vClassOk = (p) => {
+      let depth = 0;
+      for (let i = 0; i < p.length; i++) {
+        const c = p[i];
+        if (c === '\\') { i++; continue; }
+        if (c === '[') { depth++; continue; }
+        if (c === ']' && depth) { depth--; continue; }
+        if (depth && '(){}/|'.includes(c)) return false;
+      }
+      return true;
+    };
+    const STEP = { number: [1, 1], range: [1, 1], date: [1, 86400000], month: [1, 1], week: [1, 604800000], time: [60, 1000], 'datetime-local': [60, 1000] };
+    const flags = (el) => {
+      const f = { valueMissing: false, typeMismatch: false, patternMismatch: false, tooLong: false, tooShort: false, rangeUnderflow: false, rangeOverflow: false, stepMismatch: false, badInput: false, customError: !!custom.get(el) };
+      const tag = el.localName;
+      if (tag === 'input') {
+        const t = el.type, v = el.value;
+        if (el.hasAttribute('required') && REQUIRED.includes(t) && mutable(el)) {
+          if (t === 'checkbox') f.valueMissing = !el.checked;
+          else if (t === 'radio') {
+            const root = el.getRootNode();
+            const group = el.name ? Array.prototype.filter.call(root.querySelectorAll ? root.querySelectorAll('input') : [], (e) => e.type === 'radio' && e.name === el.name && e.form === el.form) : [el];
+            f.valueMissing = !group.some((e) => e.checked);
+          } else if (t === 'file') f.valueMissing = true;
+          else f.valueMissing = v === '';
+        }
+        if (v !== '') {
+          const list = t === 'email' && el.hasAttribute('multiple') ? v.split(',') : [v];
+          if (t === 'email') f.typeMismatch = !list.every((x) => EMAIL.test(x));
+          if (t === 'url') { try { new URL(v); } catch (e) { f.typeMismatch = true; } }
+          if (TEXT.includes(t) && el.hasAttribute('pattern')) {
+            let re = null;
+            const pat = el.getAttribute('pattern');
+            try { new RegExp(pat, 'v'); re = vClassOk(pat) ? new RegExp('^(?:' + pat + ')$', 'v') : null; } catch (e) { re = null; }
+            if (re) f.patternMismatch = !list.every((x) => re.test(x));
+          }
+          if (STEP[t]) {
+            const n = toNumber(t, v);
+            if (!Number.isNaN(n)) {
+              const min = toNumber(t, el.getAttribute('min')), max = toNumber(t, el.getAttribute('max'));
+              if (t === 'time' && !Number.isNaN(min) && !Number.isNaN(max) && min > max) {
+                if (n < min && n > max) { f.rangeUnderflow = true; f.rangeOverflow = true; }
+              } else {
+                if (!Number.isNaN(min) && n < min) f.rangeUnderflow = true;
+                if (!Number.isNaN(max) && n > max) f.rangeOverflow = true;
+              }
+              const sa = el.getAttribute('step');
+              if (!(sa && sa.trim().toLowerCase() === 'any')) {
+                let step = sa != null && /^(\d+|\d*\.\d+)([eE][-+]?\d+)?$/.test(sa.trim()) && Number(sa) > 0 ? Number(sa) : STEP[t][0];
+                step *= STEP[t][1];
+                if ((t === 'month' || t === 'date' || t === 'week') && step % STEP[t][1] === 0) {} 
+                let base = !Number.isNaN(min) ? min : toNumber(t, el.getAttribute('value'));
+                if (Number.isNaN(base)) base = t === 'week' ? -259200000 : 0;
+                const q = (n - base) / step;
+                if (Math.abs(q - Math.round(q)) > 1e-9 * Math.max(1, Math.abs(q))) f.stepMismatch = true;
+              }
+            }
+          }
+        }
+      } else if (tag === 'textarea') {
+        if (el.hasAttribute('required') && mutable(el) && el.value === '') f.valueMissing = true;
+      } else if (tag === 'select') {
+        if (el.hasAttribute('required')) {
+          const sel = Array.prototype.filter.call(el.options, (o) => o.selected);
+          if (!sel.length) f.valueMissing = true;
+          else if (!el.multiple && (el.size || 1) <= 1 && sel.length === 1 && sel[0] === el.options[0] && sel[0].value === '' && sel[0].parentElement === el) f.valueMissing = true;
+        }
+      }
+      f.valid = !Object.keys(f).some((k) => f[k]);
+      return f;
+    };
+    class ValidityState {}
+    for (const k of ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError', 'valid']) {
+      Object.defineProperty(ValidityState.prototype, k, { get() { return flags(this._el)[k]; }, configurable: true, enumerable: true });
+    }
+    expose('ValidityState', ValidityState);
+    const states = new WeakMap();
+    const fireInvalid = (el) => el.dispatchEvent(new Event('invalid', { cancelable: true }));
+    const check = (el) => {
+      if (barred(el)) return true;
+      if (flags(el).valid) return true;
+      fireInvalid(el);
+      return false;
+    };
+    const api = {
+      validity: { get() { let s = states.get(this); if (!s) { s = Object.create(ValidityState.prototype); Object.defineProperty(s, '_el', { value: this }); states.set(this, s); } return s; } },
+      willValidate: { get() { return !barred(this); } },
+      validationMessage: {
+        get() {
+          if (barred(this)) return '';
+          const c = custom.get(this);
+          if (c) return c;
+          const f = flags(this);
+          if (f.valid) return '';
+          if (f.valueMissing) return 'Please fill out this field.';
+          if (f.typeMismatch) return 'Please enter a valid value.';
+          if (f.patternMismatch) return 'Please match the requested format.';
+          if (f.rangeUnderflow) return 'Value must be greater than or equal to ' + this.getAttribute('min') + '.';
+          if (f.rangeOverflow) return 'Value must be less than or equal to ' + this.getAttribute('max') + '.';
+          return 'Please enter a valid value.';
+        },
+      },
+      checkValidity: { value() { return check(this); } },
+      reportValidity: { value() { return check(this); } },
+      setCustomValidity: { value(m) { if (arguments.length < 1) throw new TypeError("Failed to execute 'setCustomValidity': 1 argument required"); custom.set(this, String(m)); } },
+    };
+    for (const name of ['HTMLInputElement', 'HTMLButtonElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLOutputElement', 'HTMLFieldSetElement', 'HTMLObjectElement']) {
+      const C = G[name];
+      if (!C || !C.prototype) continue;
+      for (const [k, d] of Object.entries(api)) Object.defineProperty(C.prototype, k, Object.assign({ configurable: true, enumerable: true }, d.value ? { writable: true } : {}, d));
+    }
+    const formCheck = function () {
+      let ok = true;
+      for (const el of Array.from(this.elements || [])) {
+        if (typeof el.checkValidity !== 'function' || barred(el)) continue;
+        if (!flags(el).valid) { ok = false; fireInvalid(el); }
+      }
+      return ok;
+    };
+    if (G.HTMLFormElement) {
+      Object.defineProperty(G.HTMLFormElement.prototype, 'checkValidity', { value: formCheck, writable: true, configurable: true });
+      Object.defineProperty(G.HTMLFormElement.prototype, 'reportValidity', { value: formCheck, writable: true, configurable: true });
     }
   }
 

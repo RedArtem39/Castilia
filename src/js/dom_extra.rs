@@ -1092,24 +1092,92 @@ fn set_selected_index(it: &mut Interp, select: NodeId, idx: i32) -> Res<()> {
 
 pub fn control_value(it: &mut Interp, id: NodeId) -> String {
     match it.tag_name(id).as_str() {
-        "input" => {
-            let ty = it.attr(id, "type").unwrap_or_default().to_ascii_lowercase();
-            match it.attr(id, "value") {
-                Some(v) => v,
-                None if ty == "checkbox" || ty == "radio" => "on".into(),
-                None => String::new(),
-            }
-        }
-        "textarea" => it.doc().and_then(|d| d.text_content(id)).unwrap_or_default(),
+        "input" | "textarea" => it.doc().map(|d| d.control_value(id)).unwrap_or_default(),
         "select" => {
             let i = selected_index(it, id);
             let opts = options_of(it, id);
             if i >= 0 { option_value(it, opts[i as usize]) } else { String::new() }
         }
         "option" => option_value(it, id),
-        "button" | "li" | "param" | "data" | "meter" | "progress" | "output" => it.attr(id, "value").unwrap_or_default(),
         _ => it.attr(id, "value").unwrap_or_default(),
     }
+}
+
+/// Sets an `<input>`/`<textarea>` value the way scripts and typing do (value mode aware).
+pub fn set_control_value(it: &mut Interp, id: NodeId, v: &str) -> Res<()> {
+    let tag = it.tag_name(id);
+    if tag == "input" {
+        let ty = crate::forms::input_type(it.dom()?, id);
+        match crate::forms::mode(ty) {
+            crate::forms::Mode::Value => {}
+            crate::forms::Mode::Filename => {
+                if !v.is_empty() {
+                    return Err(it.error_ctl("InvalidStateError", "This input element accepts a filename, which may only be programmatically set to the empty string."));
+                }
+                return Ok(());
+            }
+            _ => return it.dom_set_attr(id, "value", v),
+        }
+    }
+    let d = it.dom()?;
+    d.set_control_value(id, v);
+    it.dom.dirty = true;
+    it.dom.version += 1;
+    Ok(())
+}
+
+fn selection_applies(it: &mut Interp, id: NodeId) -> bool {
+    match it.tag_name(id).as_str() {
+        "textarea" => true,
+        "input" => it.doc().is_some_and(|d| crate::forms::selection_applies(crate::forms::input_type(d, id))),
+        _ => false,
+    }
+}
+
+fn queue_select_event(it: &mut Interp, id: NodeId) -> Res<()> {
+    let g = Value::Obj(it.global.clone());
+    let f = it.get_str(&g, "__queueSelect")?;
+    if f.as_obj().is_some_and(|o| o.is_callable()) {
+        let el = it.wrap(id);
+        it.call(&f, Value::Undefined, &[el])?;
+    }
+    Ok(())
+}
+
+fn set_selection(it: &mut Interp, id: NodeId, start: u32, end: u32, dir: u8) -> Res<()> {
+    let len = u16_len(&control_value(it, id)) as u32;
+    let end = end.min(len);
+    let start = start.min(end);
+    let old = it.dom()?.selection(id);
+    it.dom()?.selections.insert(id, (start, end, dir));
+    if old != (start, end, dir) {
+        queue_select_event(it, id)?;
+    }
+    Ok(())
+}
+
+fn dir_name(d: u8) -> &'static str {
+    match d {
+        1 => "forward",
+        2 => "backward",
+        _ => "none",
+    }
+}
+
+fn dir_parse(s: &str) -> u8 {
+    match s {
+        "forward" => 1,
+        "backward" => 2,
+        _ => 0,
+    }
+}
+
+fn to_u32_arg(it: &mut Interp, v: &Value) -> Res<u32> {
+    let n = it.to_number(v)?;
+    // WebIDL unsigned long: modulo 2^32
+    let n = if n.is_finite() { crate::math::trunc(n) } else { 0.0 };
+    let m = n - crate::math::floor(n / 4294967296.0) * 4294967296.0;
+    Ok(m as u32)
 }
 
 fn setup_controls(it: &mut Interp, p: &Obj) {
@@ -1124,7 +1192,7 @@ fn setup_controls(it: &mut Interp, p: &Obj) {
             let id = it.this_node(c)?;
             let v = if c.arg(0).is_nullish() { Rc::from("") } else { it.arg_str(c, 0)? };
             match it.tag_name(id).as_str() {
-                "textarea" => it.dom_set_text(id, &v)?,
+                "textarea" | "input" => set_control_value(it, id, &v)?,
                 "select" => {
                     let opts = options_of(it, id);
                     let mut found = -1;
@@ -1147,7 +1215,11 @@ fn setup_controls(it: &mut Interp, p: &Obj) {
     }, |it, c| {
         let id = it.this_node(c)?;
         let v = it.arg_str(c, 0)?;
-        it.dom_set_attr(id, "value", &v)?;
+        if it.tag_name(id) == "textarea" {
+            it.dom_set_text(id, &v)?;
+        } else {
+            it.dom_set_attr(id, "value", &v)?;
+        }
         Ok(Value::Undefined)
     });
     it.def_accessor(
@@ -1274,21 +1346,152 @@ fn setup_controls(it: &mut Interp, p: &Obj) {
     it.def_method(p, "checkValidity", 0, |_, _| Ok(Value::Bool(true)));
     it.def_method(p, "reportValidity", 0, |_, _| Ok(Value::Bool(true)));
     it.def_method(p, "setCustomValidity", 1, |_, _| Ok(Value::Undefined));
-    it.def_method(p, "select", 0, |_, _| Ok(Value::Undefined));
-    it.def_method(p, "setSelectionRange", 2, |_, _| Ok(Value::Undefined));
-    for n in ["selectionStart", "selectionEnd"] {
-        it.def_accessor(p, n, |it, c| {
-            let id = it.this_node(c)?;
-            Ok(Value::Num(u16_len(&control_value(it, id)) as f64))
-        }, |_, _| Ok(Value::Undefined));
-    }
+    it.def_method(p, "select", 0, |it, c| {
+        let id = it.this_node(c)?;
+        if !selection_applies(it, id) {
+            return Ok(Value::Undefined);
+        }
+        let len = u16_len(&control_value(it, id)) as u32;
+        set_selection(it, id, 0, len, 0)?;
+        Ok(Value::Undefined)
+    });
+    it.def_method(p, "setSelectionRange", 2, |it, c| {
+        let id = it.this_node(c)?;
+        if !selection_applies(it, id) {
+            return Err(it.error_ctl("InvalidStateError", "The input element's type does not support selection."));
+        }
+        let s = to_u32_arg(it, &c.arg(0))?;
+        let e = to_u32_arg(it, &c.arg(1))?;
+        let d = if c.arg(2).is_undefined() { 0 } else { let t = it.arg_str(c, 2)?; dir_parse(&t) };
+        set_selection(it, id, s, e, d)?;
+        Ok(Value::Undefined)
+    });
+    it.def_method(p, "setRangeText", 1, |it, c| {
+        let id = it.this_node(c)?;
+        if !selection_applies(it, id) {
+            return Err(it.error_ctl("InvalidStateError", "The input element's type does not support selection."));
+        }
+        if c.args.is_empty() {
+            return it.type_error("Failed to execute 'setRangeText': 1 argument required, but only 0 present.");
+        }
+        let repl: Vec<u16> = it.arg_str(c, 0)?.encode_utf16().collect();
+        let value: Vec<u16> = control_value(it, id).encode_utf16().collect();
+        let (ss, se, sd) = it.dom()?.selection(id);
+        let (mut start, mut end) = (ss, se);
+        let mut mode = String::from("preserve");
+        if c.args.len() >= 3 {
+            start = to_u32_arg(it, &c.arg(1))?;
+            end = to_u32_arg(it, &c.arg(2))?;
+            if !c.arg(3).is_undefined() {
+                mode = it.arg_str(c, 3)?.to_string();
+            }
+            if start > end {
+                return Err(it.error_ctl("IndexSizeError", "The provided start value is larger than the provided end value."));
+            }
+        } else if c.args.len() == 2 {
+            return it.type_error("Failed to execute 'setRangeText': 3 arguments required");
+        }
+        let len = value.len() as u32;
+        let (start, end) = (start.min(len), end.min(len));
+        let mut nv: Vec<u16> = value[..start as usize].to_vec();
+        nv.extend_from_slice(&repl);
+        nv.extend_from_slice(&value[end as usize..]);
+        let new_value = String::from_utf16_lossy(&nv);
+        let new_len = repl.len() as u32;
+        let new_end = start + new_len;
+        let (mut s2, mut e2) = (ss, se);
+        match mode.as_str() {
+            "select" => {
+                s2 = start;
+                e2 = new_end;
+            }
+            "start" => {
+                s2 = start;
+                e2 = start;
+            }
+            "end" => {
+                s2 = new_end;
+                e2 = new_end;
+            }
+            _ => {
+                let delta = new_len as i64 - (end - start) as i64;
+                let old_end = end;
+                if s2 > old_end {
+                    s2 = (s2 as i64 + delta) as u32;
+                } else if s2 > start {
+                    s2 = start;
+                }
+                if e2 > old_end {
+                    e2 = (e2 as i64 + delta) as u32;
+                } else if e2 > start {
+                    e2 = new_end;
+                }
+            }
+        }
+        {
+            let d = it.dom()?;
+            d.values.insert(id, new_value);
+        }
+        it.dom.dirty = true;
+        it.dom.version += 1;
+        set_selection(it, id, s2, e2, sd)?;
+        Ok(Value::Undefined)
+    });
+    it.def_accessor(p, "selectionStart", |it, c| {
+        let id = it.this_node(c)?;
+        if !selection_applies(it, id) {
+            return Ok(Value::Null);
+        }
+        Ok(Value::Num(it.dom()?.selection(id).0 as f64))
+    }, |it, c| {
+        let id = it.this_node(c)?;
+        if !selection_applies(it, id) {
+            return Err(it.error_ctl("InvalidStateError", "The input element's type does not support selection."));
+        }
+        let (_, e, d) = it.dom()?.selection(id);
+        let s = to_u32_arg(it, &c.arg(0))?;
+        set_selection(it, id, s, e.max(s), d)?;
+        Ok(Value::Undefined)
+    });
+    it.def_accessor(p, "selectionEnd", |it, c| {
+        let id = it.this_node(c)?;
+        if !selection_applies(it, id) {
+            return Ok(Value::Null);
+        }
+        Ok(Value::Num(it.dom()?.selection(id).1 as f64))
+    }, |it, c| {
+        let id = it.this_node(c)?;
+        if !selection_applies(it, id) {
+            return Err(it.error_ctl("InvalidStateError", "The input element's type does not support selection."));
+        }
+        let (s, _, d) = it.dom()?.selection(id);
+        let e = to_u32_arg(it, &c.arg(0))?;
+        set_selection(it, id, s.min(e), e, d)?;
+        Ok(Value::Undefined)
+    });
+    it.def_accessor(p, "selectionDirection", |it, c| {
+        let id = it.this_node(c)?;
+        if !selection_applies(it, id) {
+            return Ok(Value::Null);
+        }
+        Ok(Value::str(dir_name(it.dom()?.selection(id).2)))
+    }, |it, c| {
+        let id = it.this_node(c)?;
+        if !selection_applies(it, id) {
+            return Err(it.error_ctl("InvalidStateError", "The input element's type does not support selection."));
+        }
+        let (s, e, _) = it.dom()?.selection(id);
+        let t = it.arg_str(c, 0)?;
+        set_selection(it, id, s, e, dir_parse(&t))?;
+        Ok(Value::Undefined)
+    });
     it.def_accessor(p, "valueAsNumber", |it, c| {
         let id = it.this_node(c)?;
         Ok(Value::Num(str_to_num(&control_value(it, id))))
     }, |it, c| {
         let id = it.this_node(c)?;
         let n = it.arg_num(c, 0)?;
-        it.dom_set_attr(id, "value", &num_to_string(n))?;
+        set_control_value(it, id, &if n.is_nan() { String::new() } else { num_to_string(n) })?;
         Ok(Value::Undefined)
     });
     it.def_method(p, "stepUp", 0, |_, _| Ok(Value::Undefined));
@@ -1705,11 +1908,11 @@ impl Interp {
                     }
                 }
                 v.push_str(text);
-                self.dom_set_attr(id, "value", &v)?;
+                set_control_value(self, id, &v)?;
             }
             "textarea" => {
                 let v = format!("{}{}", control_value(self, id), text);
-                self.dom_set_text(id, &v)?;
+                set_control_value(self, id, &v)?;
             }
             _ if editable => {
                 let v = format!("{}{}", self.dom()?.text_content(id).unwrap_or_default(), text);
@@ -1729,11 +1932,7 @@ impl Interp {
             "Backspace" | "Delete" if matches!(tag.as_str(), "input" | "textarea") => {
                 let mut v = control_value(self, id);
                 if v.pop().is_some() {
-                    if tag == "input" {
-                        self.dom_set_attr(id, "value", &v)?;
-                    } else {
-                        self.dom_set_text(id, &v)?;
-                    }
+                    set_control_value(self, id, &v)?;
                     let t = self.wrap(id);
                     let ev = self.make_event("input", "InputEvent", true, false, &[("inputType", Value::str("deleteContentBackward"))]);
                     self.dispatch_event_obj(&t, &ev)?;
@@ -1835,13 +2034,11 @@ impl Interp {
             return Ok(());
         }
         for c in form_controls(self, form) {
-            if self.tag_name(c) == "input" {
-                let ty = self.attr(c, "type").unwrap_or_default();
-                if ty != "checkbox" && ty != "radio" {
-                    self.dom_remove_attr(c, "value")?;
-                }
-            } else if self.tag_name(c) == "textarea" {
-                // keep default text
+            if matches!(self.tag_name(c).as_str(), "input" | "textarea") {
+                let d = self.dom()?;
+                d.values.remove(&c);
+                d.selections.remove(&c);
+                self.dom.dirty = true;
             }
         }
         Ok(())

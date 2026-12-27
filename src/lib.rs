@@ -14,6 +14,7 @@ pub mod cssload;
 mod css_values;
 pub mod dom;
 pub mod embed;
+pub mod forms;
 pub mod encoding;
 mod entities;
 pub mod html;

@@ -655,7 +655,7 @@ fn pseudo_matches(doc: &Document, node: NodeId, pseudo: &Pseudo) -> bool {
         Pseudo::PlaceholderShown => {
             matches!(n.tag(), Some("input" | "textarea"))
                 && n.attribute("placeholder").is_some()
-                && if n.tag() == Some("textarea") { n.children.is_empty() } else { n.attribute("value").is_none_or(str::is_empty) }
+                && doc.control_value(node).is_empty()
         }
         Pseudo::FirstChild => element_siblings(doc, node).first() == Some(&node),
         Pseudo::LastChild => element_siblings(doc, node).last() == Some(&node),

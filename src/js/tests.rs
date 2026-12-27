@@ -311,7 +311,7 @@ fn bom_apis() {
 #[test]
 fn forms_and_values() {
     check_html("<form id=f><input name=a value=1><input name=b type=checkbox checked><select name=s><option value=x>X</option><option value=y selected>Y</option></select><textarea name=t>hello</textarea></form>", "const f=document.getElementById('f');console.log(f.elements.length,new FormData(f).get('s'),new FormData(f).get('t'),f.querySelector('select').value,f.querySelector('[name=a]').value)", &["4 y hello y 1"]);
-    check_html("<input id=i>", "const i=document.getElementById('i');i.value='abc';console.log(i.value,i.getAttribute('value'),i.type)", &["abc abc text"]);
+    check_html("<input id=i>", "const i=document.getElementById('i');i.value='abc';console.log(i.value,i.getAttribute('value'),i.type)", &["abc null text"]);
 }
 
 #[test]

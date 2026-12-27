@@ -94,10 +94,10 @@ impl<'a> Ctx<'a> {
                     "reset" => self.attr(bx, "value").unwrap_or("Reset").to_string(),
                     "button" => self.attr(bx, "value").unwrap_or("").to_string(),
                     "password" => {
-                        let n = self.attr(bx, "value").map_or(0, |v| v.chars().count());
+                        let n = self.doc.control_value(bx.id).chars().count();
                         "\u{2022}".repeat(n)
                     }
-                    _ => self.attr(bx, "value").unwrap_or("").to_string(),
+                    _ => self.doc.control_value(bx.id),
                 }
             }
             _ => String::new(),
@@ -401,12 +401,12 @@ impl<'a> Ctx<'a> {
                     }
                 } else if ty == "range" {
                     out.paint.cmds.push(Command::FillRect { rect: Rect { x: 0.0, y: ch / 2.0 - 2.0, width: cw, height: 4.0 }, color: 0xffd0d0d0, radius: 2.0 });
-                    let v = self.attr(bx, "value").and_then(|v| v.parse::<f32>().ok()).unwrap_or(50.0);
+                    let v = self.doc.control_value(bx.id).parse::<f32>().unwrap_or(50.0);
                     let (mn, mx) = (self.attr(bx, "min").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0), self.attr(bx, "max").and_then(|v| v.parse::<f32>().ok()).unwrap_or(100.0));
                     let t = if mx > mn { ((v - mn) / (mx - mn)).clamp(0.0, 1.0) } else { 0.5 };
                     out.paint.cmds.push(Command::FillRect { rect: Rect { x: t * (cw - 16.0), y: 0.0, width: 16.0, height: 16.0 }, color: 0xff0075ff, radius: 8.0 });
                 } else if ty == "color" {
-                    let c = self.attr(bx, "value").and_then(color::parse_color).unwrap_or(0xff000000);
+                    let c = color::parse_color(&self.doc.control_value(bx.id)).unwrap_or(0xff000000);
                     out.paint.cmds.push(Command::FillRect { rect: Rect { x: 4.0, y: 4.0, width: (cw - 8.0).max(0.0), height: (ch - 8.0).max(0.0) }, color: c, radius: 0.0 });
                 } else {
                     let value = self.control_text(bx);
@@ -428,7 +428,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             "textarea" => {
-                let content = doc.text_content(bx.id).unwrap_or_default();
+                let content = doc.control_value(bx.id);
                 let placeholder = self.attr(bx, "placeholder").unwrap_or("").to_string();
                 let lh = self.used_line_height(s);
                 out.paint.cmds.push(Command::PushClip { rect, radius: 0.0 });

@@ -434,7 +434,11 @@ impl Interp {
         if old.as_deref() == Some(value) {
             return Ok(());
         }
+        let old_type = (name == "type" && doc.nodes[id].tag() == Some("input")).then(|| crate::forms::input_type(doc, id));
         doc.set_attribute(id, &name, value);
+        if let Some(t) = old_type {
+            input_type_changed(doc, id, t);
+        }
         self.dom.dirty = true;
         self.dom.version += 1;
         self.note_attr(id, &name, old);
@@ -447,6 +451,14 @@ impl Interp {
     pub fn dom_remove_attr(&mut self, id: NodeId, name: &str) -> Res<()> {
         let doc = self.dom()?;
         let name = name.to_ascii_lowercase();
+        if name == "type" && doc.nodes[id].tag() == Some("input") && doc.nodes[id].attribute("type").is_some() {
+            let t = crate::forms::input_type(doc, id);
+            doc.remove_attribute_raw(id, "type");
+            input_type_changed(doc, id, t);
+            self.dom.dirty = true;
+            self.dom.version += 1;
+            return Ok(());
+        }
         if let NodeKind::Element { attributes, .. } = &mut doc.nodes[id].kind {
             if let Some(pos) = attributes.iter().position(|(k, _)| *k == name) {
                 let (_, old) = attributes.remove(pos);
@@ -697,4 +709,38 @@ pub fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+/// HTML "value mode" switching when an `<input>`'s type changes from `old`.
+fn input_type_changed(doc: &mut crate::dom::Document, id: NodeId, old: &str) {
+    use crate::forms::{Mode, input_type, mode, selection_applies};
+    let new = input_type(doc, id);
+    if new == old {
+        return;
+    }
+    let (om, nm) = (mode(old), mode(new));
+    if om == Mode::Value && matches!(nm, Mode::Default | Mode::DefaultOn) {
+        if let Some(raw) = doc.values.remove(&id) {
+            let attr = |k: &str| doc.nodes[id].attribute(k).map(|s| alloc::string::ToString::to_string(s));
+            let v = crate::forms::sanitize(old, &raw, &attr);
+            if !v.is_empty() {
+                doc.set_attribute(id, "value", &v);
+            }
+        }
+    } else if om != Mode::Value && nm == Mode::Value {
+        doc.values.remove(&id);
+    } else if nm == Mode::Filename {
+        doc.values.remove(&id);
+    }
+    if nm == Mode::Value && om == Mode::Value {
+        // keep the sanitized value as the new dirty value
+        if let Some(raw) = doc.values.get(&id).cloned() {
+            let attr = |k: &str| doc.nodes[id].attribute(k).map(|s| alloc::string::ToString::to_string(s));
+            let v = crate::forms::sanitize(new, &crate::forms::sanitize(old, &raw, &attr), &attr);
+            doc.values.insert(id, v);
+        }
+    }
+    if selection_applies(new) && !selection_applies(old) {
+        doc.selections.insert(id, (0, 0, 0));
+    }
 }

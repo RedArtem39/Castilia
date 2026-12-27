@@ -1171,7 +1171,7 @@ impl<F: Fetcher + 'static, T: FontMetrics + GlyphSource> View<F, T> {
     fn field_value(&self) -> String {
         let (Some(page), Some(f)) = (self.page.as_ref(), self.focused_text_control()) else { return String::new() };
         let n = &page.document.nodes[f];
-        if n.tag() == Some("input") { n.attribute("value").unwrap_or("").to_string() } else { page.document.text_content(f).unwrap_or_default() }
+        if matches!(n.tag(), Some("input" | "textarea")) { page.document.control_value(f) } else { page.document.text_content(f).unwrap_or_default() }
     }
 
     // ------------------------------------------------------------------ text selection
