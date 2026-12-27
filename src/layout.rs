@@ -1349,7 +1349,13 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        if positioned && s.z_index.is_some() {
+        // z-index also applies to flex and grid items, positioned or not
+        let flex_item = || {
+            bx.pseudo == 0
+                && !s.is_out_of_flow()
+                && self.doc.nodes.get(bx.id).and_then(|n| n.parent).is_some_and(|p| matches!(self.st.get(p).display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid))
+        };
+        if s.z_index.is_some() && (positioned || flex_item()) {
             out.z = s.z_index;
         } else if matches!(s.position, Position::Relative | Position::Sticky) && out.z.is_none() && !is_root {
             out.z_auto = true;

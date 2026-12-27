@@ -463,6 +463,8 @@ impl<'a> Ctx<'a> {
         let mut items = Vec::new();
         let mut abs = Vec::new();
         self.grid_collect(bx, &mut items, &mut abs, 0);
+        // order-modified document order: auto-placement and painting follow `order`
+        items.sort_by_key(|&c| if c.pseudo == 0 && text_of(self.doc, c.id).is_some() { 0 } else { self.style(c).order });
         (items, abs)
     }
 
@@ -774,7 +776,9 @@ impl<'a> Ctx<'a> {
             // vertical stretch
             if matches!(align, Align::Normal | Align::Stretch | Align::Auto) && st.height.is_auto() && !replaced {
                 let target = (area_h - m.t - m.b).max(0.0);
-                if (target - out.h).abs() > 0.01 && target > out.h {
+                // stretching sets the height to the area even below the content height (the
+                // automatic minimum only applies across `auto` tracks, which already fit the content)
+                if (target - out.h).abs() > 0.01 {
                     let stretch_w = matches!(justify, Align::Normal | Align::Stretch | Align::Auto) && st.width.is_auto();
                     let args = Args {
                         avail_w: cw,
