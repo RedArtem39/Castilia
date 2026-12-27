@@ -152,7 +152,7 @@ impl Lexer {
             self.template()?
         } else if is_id_start(c) || c == '\\' {
             Tok::Ident(Rc::from(self.ident()?))
-        } else if c == '#' && r[1..].starts_with(|d: char| is_id_start(d)) {
+        } else if c == '#' && r[1..].starts_with(|d: char| is_id_start(d) || d == '\\') {
             self.pos += 1;
             Tok::Private(Rc::from(self.ident()?))
         } else if c == '/' && self.prev_regex_ok {
