@@ -57,6 +57,20 @@ const PUNCTS: &[&str] = &[
     "/", "%", "&", "|", "^", "!", "~", "?", ":", "=", ".", "@", "#",
 ];
 
+/// `_` numeric separators only between two digits.
+fn separators_ok(digits: &str, radix: u32) -> bool {
+    let b = digits.as_bytes();
+    for (k, &c) in b.iter().enumerate() {
+        if c == b'_' {
+            let ok = |x: Option<&u8>| x.is_some_and(|d| (*d as char).is_digit(radix));
+            if !ok(if k == 0 { None } else { b.get(k - 1) }) || !ok(b.get(k + 1)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn is_id_start(c: char) -> bool {
     // Other_ID_Start (℘ ℮ ゛ ゜ and two Mongolian letters) are identifier starts too
     c == '$' || c == '_' || c.is_alphabetic() || (!c.is_ascii() && c.is_alphanumeric()) || matches!(c, '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212e}' | '\u{309b}' | '\u{309c}')
@@ -304,6 +318,9 @@ impl Lexer {
                     }
                     i += 1;
                 }
+                if !separators_ok(&r[2..i], radix) || i == 2 {
+                    return self.err("invalid numeric separator");
+                }
                 if i < b.len() && b[i] == b'n' {
                     let text: String = r[..i].chars().filter(|c| *c != '_').collect();
                     self.pos += i + 1;
@@ -346,6 +363,9 @@ impl Lexer {
                 i = j;
                 digits(&mut i, &mut text);
             }
+        }
+        if r[..i].contains('_') && (r.starts_with("0_") || r[..i].split(['.', 'e', 'E', '+', '-']).any(|part| !separators_ok(part, 10))) {
+            return self.err("invalid numeric separator");
         }
         if i < b.len() && b[i] == b'n' {
             self.pos += i + 1;

@@ -30,6 +30,8 @@ struct Checker<'a> {
     names: &'a Interner,
     /// Private names declared by the enclosing classes, innermost last.
     privates: Vec<Vec<String>>,
+    /// The next statement is a module/script top-level statement (where import/export may stand).
+    at_top: bool,
 }
 
 fn err<T>(msg: &str) -> Result<T, String> {
@@ -52,9 +54,10 @@ pub fn check_program(p: &Program, names: &Interner) -> R {
         super_call: true,
         super_prop: true,
     };
-    let mut c = Checker { names, privates: Vec::new() };
+    let mut c = Checker { names, privates: Vec::new(), at_top: false };
     c.top_level(&p.body.stmts, &[], &cx, true)?;
     for s in &p.body.stmts {
+        c.at_top = p.is_module;
         c.stmt(s, &cx)?;
     }
     Ok(())
@@ -245,6 +248,10 @@ impl<'a> Checker<'a> {
     }
 
     fn stmt(&mut self, s: &Stmt, cx: &Cx) -> R {
+        let top = core::mem::take(&mut self.at_top);
+        if !top && matches!(s, Stmt::Import { .. } | Stmt::ExportNamed { .. } | Stmt::ExportDecl(..) | Stmt::ExportDefault(_) | Stmt::ExportAll(..)) {
+            return err("import and export may only appear at the top level of a module");
+        }
         match s {
             Stmt::Expr(e) | Stmt::Throw(e) => self.expr(e, cx),
             Stmt::Var(_, decls) => {
@@ -607,7 +614,13 @@ impl<'a> Checker<'a> {
                 }
                 self.expr(obj, cx)
             }
-            Expr::OptChain(x) | Expr::Paren(x) | Expr::Await(x) | Expr::ImportCall(x) | Expr::SuperMember(x) => self.expr(x, cx),
+            Expr::SuperMember(x) => {
+                if !cx.super_prop {
+                    return err("'super' keyword unexpected here");
+                }
+                self.expr(x, cx)
+            }
+            Expr::OptChain(x) | Expr::Paren(x) | Expr::Await(x) | Expr::ImportCall(x) => self.expr(x, cx),
             Expr::Seq(es) => {
                 for x in es {
                     self.expr(x, cx)?;
@@ -618,8 +631,18 @@ impl<'a> Checker<'a> {
                 Some(x) => self.expr(x, cx),
                 None => Ok(()),
             },
-            Expr::SuperCall(a) => self.args(a, cx),
-            Expr::SuperDot(_) => Ok(()),
+            Expr::SuperCall(a) => {
+                if !cx.super_call {
+                    return err("'super' keyword unexpected here");
+                }
+                self.args(a, cx)
+            }
+            Expr::SuperDot(_) => {
+                if !cx.super_prop {
+                    return err("'super' keyword unexpected here");
+                }
+                Ok(())
+            }
         }
     }
 

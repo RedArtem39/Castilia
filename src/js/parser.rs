@@ -497,7 +497,8 @@ impl<'i> Parser<'i> {
                 return self.err("In strict mode code, functions can only be declared at top level or inside a block");
             }
         }
-        if kind == 1 {
+        if kind == 0 || kind == 1 {
+            // labelled function declarations may not be the body of an if or a loop
             self.label_in_loop = true;
         }
         self.sub_statement()
@@ -891,7 +892,9 @@ impl<'i> Parser<'i> {
             if self.eat_punct("...")? {
                 let pat = self.binding_pattern()?;
                 params.push(Param { pat, default: None, rest: true });
-                self.eat_punct(",")?;
+                if self.is_punct(",") || self.is_punct("=") {
+                    return self.err("a rest parameter must be last and cannot have a trailing comma or default");
+                }
                 break;
             }
             let pat = self.binding_pattern()?;
@@ -1638,6 +1641,9 @@ impl<'i> Parser<'i> {
             }
             return Ok(Expr::NewTarget);
         }
+        if self.is_kw("import") && !self.src[self.tok.start..self.tok.end].contains('\\') {
+            return self.err("Cannot use new with import");
+        }
         let mut callee = if self.is_kw("new") { self.new_expression()? } else { self.primary()? };
         loop {
             if self.is_punct(".") {
@@ -1799,12 +1805,32 @@ impl<'i> Parser<'i> {
                 "import" => {
                     self.advance()?;
                     if self.eat_punct(".")? {
-                        self.ident_name()?;
+                        let n = self.ident_name()?;
+                        if matches!(&*n, "defer" | "source") {
+                            // import.defer(specifier) / import.source(specifier): one argument, no spread
+                            self.expect_punct("(")?;
+                            if self.is_punct(")") || self.is_punct("...") {
+                                return self.err("import phase call takes one specifier");
+                            }
+                            let e = self.assignment()?;
+                            self.eat_punct(",")?;
+                            self.expect_punct(")")?;
+                            return Ok(Expr::ImportCall(Box::new(e)));
+                        }
+                        if &*n != "meta" || !self.is_module {
+                            return self.err("import.meta is only valid in module code");
+                        }
                         return Ok(Expr::ImportMeta);
                     }
                     self.expect_punct("(")?;
+                    if self.is_punct(")") || self.is_punct("...") {
+                        return self.err("import() takes a specifier");
+                    }
                     let e = self.assignment()?;
                     if self.eat_punct(",")? && !self.is_punct(")") {
+                        if self.is_punct("...") {
+                            return self.err("import() does not take spread arguments");
+                        }
                         self.assignment()?;
                         self.eat_punct(",")?;
                     }
@@ -1884,6 +1910,9 @@ impl<'i> Parser<'i> {
                 props.push(PropDef { key, value: PropValue::Value(v) });
             } else if let Some(id) = ident_key {
                 // shorthand
+                if is_reserved(&id) {
+                    return self.err("reserved word as a shorthand property");
+                }
                 let n = self.name(&id);
                 if &*id == "arguments" {
                     for f in self.fns.iter_mut().rev() {
