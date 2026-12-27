@@ -30,7 +30,8 @@ function meta(src) {
   return m;
 }
 function makeContext(out) {
-  const ctx = vm.createContext({});
+  // microtasks run inside evaluation so the timeout also stops runaway promise jobs
+  const ctx = vm.createContext({}, { microtaskMode: 'afterEvaluate' });
   const g = vm.runInContext('globalThis', ctx);
   g.print = x => out.push(String(x));
   g.console = { log: x => out.push(String(x)) };
@@ -74,7 +75,11 @@ async function runOne(rel) {
       new vm.Script(body, { filename: rel }).runInContext(ctx, { timeout: 5000 });
     }
     if (has('async')) {
-      for (let i = 0; i < 40 && !out.some(l => /Test262:Async/.test(l)); i++) await new Promise(r => setTimeout(r, 25));
+      // drain the context's microtask queue (afterEvaluate mode) with a bounded evaluation
+      for (let i = 0; i < 40 && !out.some(l => /Test262:Async/.test(l)); i++) {
+        vm.runInContext('0', ctx, { timeout: 2000 });
+        await new Promise(r => setTimeout(r, 5));
+      }
     }
   } catch (e) { err = e; }
   const name = e => (e && e.constructor && e.constructor.name) || (e && e.name) || String(e);

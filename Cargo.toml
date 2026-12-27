@@ -39,3 +39,7 @@ required-features = ["host-net"]
 
 [[example]]
 name = "t262"
+
+[[example]]
+name = "browser"
+required-features = ["host-net"]

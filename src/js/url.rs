@@ -141,7 +141,8 @@ impl Url {
         let mut u = Url { scheme: scheme.clone(), ..Default::default() };
         if rest.starts_with("//") || (special && scheme != "file") {
             let r = rest.trim_start_matches('/');
-            let r = if special { r } else { &rest[2..] };
+            // file:///path has an empty host: only the two authority slashes go
+            let r = if special && scheme != "file" { r } else { &rest[2..] };
             let end = r.find(['/', '?', '#']).unwrap_or(r.len());
             let auth = &r[..end];
             u.has_authority = true;
@@ -316,6 +317,12 @@ pub fn resolve(base: &str, rel: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_urls_keep_the_path() {
+        assert_eq!(resolve("file:///home/u/a.html", "b.html").as_deref(), Some("file:///home/u/b.html"));
+        assert_eq!(resolve("file:///home/u/a.html", "#x").as_deref(), Some("file:///home/u/a.html#x"));
+    }
 
     #[test]
     fn parse_and_resolve() {
