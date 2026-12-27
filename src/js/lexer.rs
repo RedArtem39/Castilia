@@ -240,6 +240,9 @@ impl Lexer {
                 }
                 self.pos += 2;
                 let ch = self.unicode_escape()?;
+                if !((out.is_empty() && is_id_start(ch)) || (!out.is_empty() && is_id_part(ch))) {
+                    return self.err("invalid Unicode escape in identifier");
+                }
                 out.push(ch);
             } else if (out.is_empty() && is_id_start(c)) || (!out.is_empty() && is_id_part(c)) {
                 out.push(c);

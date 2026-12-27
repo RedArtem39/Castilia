@@ -730,6 +730,7 @@ impl<'a> Checker<'a> {
                 let mut nc = cx.clone();
                 nc.is_gen = f.is_generator;
                 nc.is_async = f.is_async || cx.module;
+                nc.static_block = false;
                 nc.strict = cx.strict || f.strict;
                 self.binding(n, &nc)?;
             } else if f.kind == FnKind::Normal {
@@ -746,8 +747,9 @@ impl<'a> Checker<'a> {
         cx.strict = outer.strict || f.strict;
         if f.is_arrow {
             cx.is_async = f.is_async || outer.module;
-            // an arrow keeps the enclosing `yield`/`await` restrictions for its parameters
+            // an arrow keeps the enclosing `yield`/`await` restrictions for its parameters only
             cx.is_gen = false;
+            cx.static_block = false;
         } else {
             cx.is_gen = f.is_generator;
             cx.is_async = f.is_async || outer.module;

@@ -57,7 +57,7 @@ fn length(s: &str, of: f32) -> Option<f32> {
     if let Some(v) = s.strip_suffix("pt") {
         return v.trim().parse::<f32>().ok().map(|v| v * 4.0 / 3.0);
     }
-    number(s)
+    number(s).or_else(|| transform_arg(s, false))
 }
 
 fn numbers(s: &str) -> Vec<f32> {
@@ -263,8 +263,18 @@ impl Svg {
             return;
         }
         let mut m = *m;
-        if let Some(tf) = decls.iter().rev().find(|(k, _)| k == "transform").map(|(_, v)| v.as_str()) {
-            m = m.then(&parse_transform(tf));
+        // the last valid declaration wins (an invalid `style` transform falls back to the attribute)
+        let n_attrs = match &self.doc.nodes[node].kind {
+            NodeKind::Element { attributes, .. } => attributes.len(),
+            _ => 0,
+        };
+        let css_t = decls[n_attrs.min(decls.len())..].iter().rev().filter(|(k, _)| k == "transform").find_map(|(_, v)| parse_transform_list(v, vw, vh, true));
+        let attr_t = || attr(&self.doc, node, "transform").map(|v| parse_transform_list(v, vw, vh, false).unwrap_or(Mat::IDENTITY));
+        if let Some(t) = css_t.or_else(attr_t) {
+            match decls.iter().rev().find(|(k, _)| k == "transform-origin").map(|(_, v)| parse_origin(v, vw, vh)) {
+                Some((ox, oy)) => m = m.then(&Mat::translate(ox, oy)).then(&t).then(&Mat::translate(-ox, -oy)),
+                None => m = m.then(&t),
+            }
         }
         let get = |name: &str, of: f32| decls.iter().rev().find(|(k, _)| k == name).and_then(|(_, v)| length(v, of)).unwrap_or(0.0);
         let diag = math::sqrt32((vw * vw + vh * vh) / 2.0);
@@ -737,33 +747,137 @@ fn parse_rules(css: &str) -> Vec<(Sel, Vec<(String, String)>)> {
     out
 }
 
+/// One transform argument: a number with an optional CSS unit, as px (lengths) or degrees (angles).
+fn transform_arg(tok: &str, angle: bool) -> Option<f32> {
+    let t = tok.trim();
+    let split = t.find(|c: char| c.is_ascii_alphabetic() || c == '%').unwrap_or(t.len());
+    // an exponent like 1e3 is part of the number
+    let split = if t[split..].starts_with(['e', 'E']) && t[split + 1..].starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+') {
+        t[split + 1..].find(|c: char| c.is_ascii_alphabetic() || c == '%').map_or(t.len(), |k| split + 1 + k)
+    } else {
+        split
+    };
+    let v: f32 = t[..split].parse().ok()?;
+    let unit = &t[split..];
+    Some(if angle {
+        match unit {
+            "" | "deg" => v,
+            "rad" => v * 180.0 / core::f32::consts::PI,
+            "grad" => v * 0.9,
+            "turn" => v * 360.0,
+            _ => return None,
+        }
+    } else {
+        match unit {
+            "" | "px" => v,
+            "cm" => v * 96.0 / 2.54,
+            "mm" => v * 96.0 / 25.4,
+            "q" | "Q" => v * 96.0 / 101.6,
+            "in" => v * 96.0,
+            "pt" => v * 4.0 / 3.0,
+            "pc" => v * 16.0,
+            "em" | "rem" => v * 16.0,
+            _ => return None,
+        }
+    })
+}
+
+/// The `transform` attribute or property (SVG list syntax and CSS functions with units).
+/// An invalid list means no transform at all.
 pub fn parse_transform(s: &str) -> Mat {
+    parse_transform_list(s, 0.0, 0.0, false).unwrap_or(Mat::IDENTITY)
+}
+
+/// `vw`/`vh`: the reference box for percentages in translations. `css`: the CSS `transform`
+/// property syntax (units allowed); otherwise the SVG attribute syntax (plain numbers only).
+fn parse_transform_list(s: &str, vw: f32, vh: f32, css: bool) -> Option<Mat> {
     let mut m = Mat::IDENTITY;
-    let mut rest = s;
-    while let Some(open) = rest.find('(') {
-        let name = rest[..open].trim().trim_start_matches(',').trim();
-        let Some(close) = rest[open..].find(')') else { break };
-        let a = numbers(&rest[open + 1..open + close]);
+    let mut rest = s.trim();
+    if rest == "none" {
+        return Some(m);
+    }
+    while !rest.trim_start_matches([',', ' ', '\t', '\n', '\r']).is_empty() {
+        rest = rest.trim_start_matches([',', ' ', '\t', '\n', '\r']);
+        let open = rest.find('(')?;
+        let name = rest[..open].trim();
+        let close = rest[open..].find(')')?;
+        let args: Vec<&str> = rest[open + 1..open + close].split([',', ' ', '\t', '\n', '\r']).filter(|a| !a.is_empty()).collect();
         rest = &rest[open + close + 1..];
-        let t = match (name, a.len()) {
-            ("matrix", 6) => Mat([a[0], a[1], a[2], a[3], a[4], a[5]]),
-            ("translate", 1) => Mat::translate(a[0], 0.0),
-            ("translate", 2) => Mat::translate(a[0], a[1]),
-            ("scale", 1) => Mat([a[0], 0.0, 0.0, a[0], 0.0, 0.0]),
-            ("scale", 2) => Mat([a[0], 0.0, 0.0, a[1], 0.0, 0.0]),
-            ("rotate", n) if n == 1 || n == 3 => {
-                let r = (a[0] as f64).to_radians();
-                let (s, c) = (math::sin(r) as f32, math::cos(r) as f32);
-                let rot = Mat([c, s, -s, c, 0.0, 0.0]);
-                if n == 3 { Mat::translate(a[1], a[2]).then(&rot).then(&Mat::translate(-a[1], -a[2])) } else { rot }
+        let len = |i: usize| {
+            args.get(i).and_then(|a| match a.strip_suffix('%') {
+                Some(p) if css => p.parse::<f32>().ok().map(|v| v * if i == 0 && name != "translateY" { vw } else { vh } / 100.0),
+                Some(_) => None,
+                None if css => transform_arg(a, false),
+                None => a.parse::<f32>().ok(),
+            })
+        };
+        let ang = |i: usize| args.get(i).and_then(|a| if css { transform_arg(a, true) } else { a.parse::<f32>().ok() });
+        let num = |i: usize| args.get(i).and_then(|a| a.parse::<f32>().ok());
+        let rot = |deg: f32| {
+            let r = (deg as f64).to_radians();
+            let (s, c) = (math::sin(r) as f32, math::cos(r) as f32);
+            Mat([c, s, -s, c, 0.0, 0.0])
+        };
+        let tan = |deg: f32| math::tan((deg as f64).to_radians()) as f32;
+        let n = args.len();
+        let t = match (name, n) {
+            ("matrix", 6) => Mat([num(0)?, num(1)?, num(2)?, num(3)?, num(4)?, num(5)?]),
+            ("translate", 1) => Mat::translate(len(0)?, 0.0),
+            ("translate", 2) => Mat::translate(len(0)?, len(1)?),
+            ("translateX", 1) => Mat::translate(len(0)?, 0.0),
+            ("translateY", 1) => Mat::translate(0.0, len(0)?),
+            ("scale", 1) => Mat([num(0)?, 0.0, 0.0, num(0)?, 0.0, 0.0]),
+            ("scale", 2) => Mat([num(0)?, 0.0, 0.0, num(1)?, 0.0, 0.0]),
+            ("scaleX", 1) => Mat([num(0)?, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            ("scaleY", 1) => Mat([1.0, 0.0, 0.0, num(0)?, 0.0, 0.0]),
+            ("rotate", 1) => rot(ang(0)?),
+            ("rotate", 3) => {
+                let (cx, cy) = (num(1)?, num(2)?);
+                Mat::translate(cx, cy).then(&rot(ang(0)?)).then(&Mat::translate(-cx, -cy))
             }
-            ("skewX", 1) => Mat([1.0, 0.0, math::tan((a[0] as f64).to_radians()) as f32, 1.0, 0.0, 0.0]),
-            ("skewY", 1) => Mat([1.0, math::tan((a[0] as f64).to_radians()) as f32, 0.0, 1.0, 0.0, 0.0]),
-            _ => Mat::IDENTITY,
+            ("skewX", 1) => Mat([1.0, 0.0, tan(ang(0)?), 1.0, 0.0, 0.0]),
+            ("skewY", 1) => Mat([1.0, tan(ang(0)?), 0.0, 1.0, 0.0, 0.0]),
+            ("skew", 1) => Mat([1.0, 0.0, tan(ang(0)?), 1.0, 0.0, 0.0]),
+            ("skew", 2) => Mat([1.0, tan(ang(1)?), tan(ang(0)?), 1.0, 0.0, 0.0]),
+            _ => return None,
         };
         m = m.then(&t);
     }
-    m
+    Some(m)
+}
+
+/// `transform-origin` in user units (`vw`/`vh` resolve percentages and keywords).
+fn parse_origin(s: &str, vw: f32, vh: f32) -> (f32, f32) {
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    let one = |p: &str, of: f32, horiz: bool| -> Option<f32> {
+        match p {
+            "left" if horiz => Some(0.0),
+            "right" if horiz => Some(of),
+            "top" if !horiz => Some(0.0),
+            "bottom" if !horiz => Some(of),
+            "center" => Some(of / 2.0),
+            p if p.ends_with('%') => p[..p.len() - 1].parse::<f32>().ok().map(|v| v * of / 100.0),
+            p => transform_arg(p, false),
+        }
+    };
+    match parts.as_slice() {
+        [a] => {
+            if matches!(*a, "top" | "bottom") {
+                (vw / 2.0, one(a, vh, false).unwrap_or(0.0))
+            } else {
+                (one(a, vw, true).unwrap_or(0.0), vh / 2.0)
+            }
+        }
+        [a, b, ..] => {
+            let swap = matches!(*a, "top" | "bottom") || matches!(*b, "left" | "right");
+            if swap {
+                (one(b, vw, true).unwrap_or(0.0), one(a, vh, false).unwrap_or(0.0))
+            } else {
+                (one(a, vw, true).unwrap_or(0.0), one(b, vh, false).unwrap_or(0.0))
+            }
+        }
+        _ => (0.0, 0.0),
+    }
 }
 
 /// SVG path data. Returns the path and whether each subpath was closed.

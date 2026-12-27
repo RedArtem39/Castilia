@@ -60,6 +60,10 @@ pub struct Parser<'i> {
     is_module: bool,
     no_in: bool,
     depth: usize,
+    /// The next statement is the body of a loop (or a label chain inside one).
+    label_in_loop: bool,
+    /// Parse the next `let` as an identifier (single-statement context, `let` then a new line).
+    let_ident: bool,
 }
 
 type PResult<T> = Result<T, String>;
@@ -81,6 +85,8 @@ pub fn parse_program(src: &str, interner: &mut Interner, is_module: bool) -> PRe
         is_module,
         no_in: false,
         depth: 0,
+        label_in_loop: false,
+        let_ident: false,
     };
     p.advance()?;
     let mut stmts = Vec::new();
@@ -305,6 +311,8 @@ impl<'i> Parser<'i> {
     }
 
     fn statement_inner(&mut self) -> PResult<Stmt> {
+        let label_in_loop = core::mem::take(&mut self.label_in_loop);
+        let let_ident = core::mem::take(&mut self.let_ident);
         let tok = self.tok.tok.clone();
         match &tok {
             Tok::Punct("{") => Ok(Stmt::Block(self.block_body()?)),
@@ -320,6 +328,7 @@ impl<'i> Parser<'i> {
                     self.semicolon()?;
                     Ok(Stmt::Var(kind, decls))
                 }
+                "let" if let_ident || self.src[self.tok.start..self.tok.end].contains('\\') => self.expression_statement(),
                 "let" => {
                     let next = self.peek()?;
                     let is_decl = match &next.tok {
@@ -362,8 +371,8 @@ impl<'i> Parser<'i> {
                     self.expect_punct("(")?;
                     let test = self.expression()?;
                     self.expect_punct(")")?;
-                    let cons = self.sub_statement()?;
-                    let alt = if self.eat_kw("else")? { Some(Box::new(self.sub_statement()?)) } else { None };
+                    let cons = self.sub_statement_kind(0)?;
+                    let alt = if self.eat_kw("else")? { Some(Box::new(self.sub_statement_kind(0)?)) } else { None };
                     Ok(Stmt::If(test, Box::new(cons), alt))
                 }
                 "for" => self.for_statement(),
@@ -372,12 +381,12 @@ impl<'i> Parser<'i> {
                     self.expect_punct("(")?;
                     let test = self.expression()?;
                     self.expect_punct(")")?;
-                    let body = self.sub_statement()?;
+                    let body = self.sub_statement_kind(1)?;
                     Ok(Stmt::While(test, Box::new(body)))
                 }
                 "do" => {
                     self.advance()?;
-                    let body = self.sub_statement()?;
+                    let body = self.sub_statement_kind(1)?;
                     self.expect_kw("while")?;
                     self.expect_punct("(")?;
                     let test = self.expression()?;
@@ -423,7 +432,7 @@ impl<'i> Parser<'i> {
                     self.expect_punct("(")?;
                     let obj = self.expression()?;
                     self.expect_punct(")")?;
-                    let body = self.statement()?;
+                    let body = self.sub_statement_kind(3)?;
                     Ok(Stmt::With(obj, Box::new(body)))
                 }
                 "import" => {
@@ -443,7 +452,8 @@ impl<'i> Parser<'i> {
                             let label = self.name(kw);
                             self.advance()?;
                             self.advance()?;
-                            let body = self.sub_statement()?;
+                            self.label_in_loop = label_in_loop;
+                            let body = self.sub_statement_kind(2)?;
                             return Ok(Stmt::Labeled(label, Box::new(body)));
                         }
                     }
@@ -452,6 +462,45 @@ impl<'i> Parser<'i> {
             },
             _ => self.expression_statement(),
         }
+    }
+
+    /// Body of an `if` (0), loop (1), label (2) or `with` (3): no lexical declarations, and
+    /// function declarations only where Annex B allows them (sloppy `if` bodies and labels).
+    fn sub_statement_kind(&mut self, kind: u8) -> PResult<Stmt> {
+        let strict = self.fns.last().is_some_and(|f| f.strict);
+        let in_loop_chain = kind == 2 && self.label_in_loop;
+        self.label_in_loop = false;
+        if self.is_kw("const") || self.is_kw("class") {
+            return self.err("Lexical declaration cannot appear in a single-statement context");
+        }
+        if self.is_kw("let") && !self.src[self.tok.start..self.tok.end].contains('\\') {
+            let next = self.peek()?;
+            match &next.tok {
+                Tok::Punct("[") => return self.err("Lexical declaration cannot appear in a single-statement context"),
+                Tok::Ident(_) | Tok::Punct("{") if !next.nl => return self.err("Lexical declaration cannot appear in a single-statement context"),
+                _ => {
+                    self.let_ident = true;
+                    return self.statement();
+                }
+            }
+        }
+        if self.is_kw("async") {
+            let next = self.peek()?;
+            if !next.nl && matches!(&next.tok, Tok::Ident(n) if &**n == "function") {
+                return self.err("Async functions can only be declared at the top level or inside a block");
+            }
+        }
+        if self.is_kw("function") {
+            let next = self.peek()?;
+            let generator = matches!(next.tok, Tok::Punct("*"));
+            if kind == 1 || kind == 3 || in_loop_chain || strict || generator {
+                return self.err("In strict mode code, functions can only be declared at top level or inside a block");
+            }
+        }
+        if kind == 1 {
+            self.label_in_loop = true;
+        }
+        self.sub_statement()
     }
 
     /// Statement in a position where declarations create their own implicit block.
@@ -531,7 +580,7 @@ impl<'i> Parser<'i> {
                 self.advance()?;
                 let rhs = if is_of { self.assignment()? } else { self.expression()? };
                 self.expect_punct(")")?;
-                let body = Box::new(self.sub_statement()?);
+                let body = Box::new(self.sub_statement_kind(1)?);
                 let head = ForHead::Var(kind, pat);
                 return Ok(if is_of { Stmt::ForOf { head, iter: rhs, body, is_await } } else { Stmt::ForIn { head, obj: rhs, body } });
             }
@@ -557,7 +606,7 @@ impl<'i> Parser<'i> {
                 let pat = self.expr_to_pat(e)?;
                 let rhs = if is_of { self.assignment()? } else { self.expression()? };
                 self.expect_punct(")")?;
-                let body = Box::new(self.sub_statement()?);
+                let body = Box::new(self.sub_statement_kind(1)?);
                 let head = ForHead::Pat(pat);
                 return Ok(if is_of { Stmt::ForOf { head, iter: rhs, body, is_await } } else { Stmt::ForIn { head, obj: rhs, body } });
             }
@@ -568,7 +617,7 @@ impl<'i> Parser<'i> {
         self.expect_punct(";")?;
         let update = if self.is_punct(")") { None } else { Some(self.expression()?) };
         self.expect_punct(")")?;
-        let body = Box::new(self.sub_statement()?);
+        let body = Box::new(self.sub_statement_kind(1)?);
         Ok(Stmt::For { init, test, update, body, lets: Vec::new() })
     }
 
