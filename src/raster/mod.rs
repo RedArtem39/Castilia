@@ -11,6 +11,7 @@ pub mod blur;
 pub mod decode;
 pub mod encode;
 pub mod path;
+pub mod svg;
 
 use crate::layout::{Command, DisplayList, Font, FontMetrics, Rect};
 use crate::math;
@@ -48,6 +49,10 @@ pub trait GlyphSource {
 /// Decoded images for `Command::Image` sources, supplied by the host (it owns the network).
 pub trait ImageSource {
     fn image(&self, src: &str) -> Option<Rc<Image>>;
+    /// SVG images are drawn as vectors at the size they are painted.
+    fn vector(&self, _src: &str) -> Option<Rc<svg::Svg>> {
+        None
+    }
 }
 
 /// No images.
@@ -63,11 +68,31 @@ impl ImageSource for NoImages {
 pub struct ImageCache {
     pub bytes: BTreeMap<alloc::string::String, Vec<u8>>,
     decoded: RefCell<BTreeMap<alloc::string::String, Option<Rc<Image>>>>,
+    vectors: RefCell<BTreeMap<alloc::string::String, Option<Rc<svg::Svg>>>>,
     /// Decoder for formats the engine does not know (JPEG, WebP, ...).
     pub fallback: Option<fn(&[u8]) -> Option<Image>>,
 }
 
+fn is_svg(src: &str, bytes: &[u8]) -> bool {
+    if src.get(..19).is_some_and(|p| p.eq_ignore_ascii_case("data:image/svg+xml;")) || src.get(..19).is_some_and(|p| p.eq_ignore_ascii_case("data:image/svg+xml,")) {
+        return true;
+    }
+    let head = &bytes[..bytes.len().min(512)];
+    let t = core::str::from_utf8(head).unwrap_or("").trim_start_matches('\u{feff}').trim_start();
+    t.starts_with("<svg") || (t.starts_with("<?xml") && t.contains("<svg")) || (t.starts_with("<!") && t.contains("<svg"))
+}
+
 impl ImageSource for ImageCache {
+    fn vector(&self, src: &str) -> Option<Rc<svg::Svg>> {
+        if let Some(v) = self.vectors.borrow().get(src) {
+            return v.clone();
+        }
+        let bytes = if src.starts_with("data:") { crate::image::decode_data_url(src) } else { self.bytes.get(src).cloned() };
+        let v = bytes.filter(|b| is_svg(src, b)).and_then(|b| svg::Svg::parse(&b)).map(Rc::new);
+        self.vectors.borrow_mut().insert(src.into(), v.clone());
+        v
+    }
+
     fn image(&self, src: &str) -> Option<Rc<Image>> {
         if let Some(i) = self.decoded.borrow().get(src) {
             return i.clone();
@@ -313,7 +338,9 @@ impl<'a> Painter<'a> {
                 self.text(st, *x, *y, text, &font, *color, *decoration, *width, *letter_spacing, *blur);
             }
             Command::Image { rect, src, opacity, .. } => {
-                if let Some(img) = self.images.image(src) {
+                if let Some(v) = self.images.vector(src) {
+                    vector(st, rect, &v, *opacity);
+                } else if let Some(img) = self.images.image(src) {
                     image(st, rect, &img, *opacity);
                 }
             }
@@ -618,6 +645,31 @@ fn image(st: &mut State, rect: &Rect, img: &Image, opacity: f32) {
     });
 }
 
+fn vector(st: &mut State, rect: &Rect, img: &svg::Svg, opacity: f32) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    // an image is clipped to its box
+    let Some(clip) = st.mask_of(Path::rect(rect.x, rect.y, rect.width, rect.height)) else { return };
+    let base = st.m;
+    let limit = st.clip().bounds.intersect(&clip.area);
+    let mut shapes: Vec<(Path, svg::Paint, bool)> = Vec::new();
+    img.render(&base, (rect.x, rect.y, rect.width, rect.height), opacity, &mut |p, paint, eo| shapes.push((p, paint.clone(), eo)));
+    for (p, paint, eo) in shapes {
+        let Some(mut m) = path::fill_mask_rule(&p, limit, eo) else { continue };
+        for y in m.area.y0..m.area.y1 {
+            for x in m.area.x0..m.area.x1 {
+                let i = (y - m.area.y0) as usize * m.area.width() + (x - m.area.x0) as usize;
+                m.data[i] = (m.data[i] as u32 * clip.get(x, y) as u32 / 255) as u8;
+            }
+        }
+        match paint {
+            svg::Paint::Solid(c) => st.blend_mask(&m, c),
+            other => st.blend_shaded(&m, |x, y| premul(other.at(x, y))),
+        }
+    }
+}
+
 fn sample_nearest(img: &Image, u: f32, v: f32) -> u32 {
     let x = (u as i32).clamp(0, img.width as i32 - 1) as usize;
     let y = (v as i32).clamp(0, img.height as i32 - 1) as usize;
@@ -786,5 +838,30 @@ mod tests {
         assert_eq!((img.width, img.height), (2, 1));
         assert_eq!(img.pixels[0], 0xffff0000);
         assert_eq!(img.pixels[1] >> 24, 0x80);
+    }
+}
+
+#[cfg(test)]
+mod svg_tests {
+    use super::*;
+
+    #[test]
+    fn inline_svg_paints() {
+        let html = "<body style='margin:0'><svg width=20 height=20 viewBox='0 0 10 10' style='display:block'><rect width=10 height=10 fill='#00ff00'/></svg>";
+        let list = crate::render(html, "", 40.0, &crate::tests::Mono);
+        let img = list.commands.iter().find_map(|c| match c { Command::Image { src, rect, .. } => Some((src.clone(), *rect)), _ => None });
+        let (src, rect) = img.expect("image command");
+        let cache = ImageCache::default();
+        let v = cache.vector(&src);
+        assert!(v.is_some(), "{src}");
+        let mut px = Pixmap::new(40, 40);
+        let mut gc = GlyphCache::new();
+        struct G;
+        impl GlyphSource for G {
+            fn shape(&self, _t: &str, _f: &Font, _l: f32) -> Vec<Glyph> { Vec::new() }
+            fn outline(&self, _f: u32, _g: u16, _s: f32, _p: &mut Path) -> bool { false }
+        }
+        Painter { glyphs: &G, metrics: &crate::tests::Mono, images: &cache, cache: &mut gc }.paint(&list, &mut px, (0.0, 0.0));
+        assert_eq!(px.pixels[5 * 40 + 5], 0xff00ff00, "{rect:?}");
     }
 }

@@ -250,6 +250,11 @@ impl Mask {
 /// Rasterize `path` (device coordinates) into a coverage mask limited to `limit`.
 /// `even_odd` selects the even-odd fill rule (approximated from the accumulated winding).
 pub fn fill_mask(path: &Path, limit: IRect) -> Option<Mask> {
+    fill_mask_rule(path, limit, false)
+}
+
+/// [`fill_mask`] with a choice of fill rule.
+pub fn fill_mask_rule(path: &Path, limit: IRect, even_odd: bool) -> Option<Mask> {
     let area = IRect::from_bounds(path.bounds()?).intersect(&limit);
     if area.is_empty() {
         return None;
@@ -275,7 +280,13 @@ pub fn fill_mask(path: &Path, limit: IRect) -> Option<Mask> {
         let out = &mut data[y * w..y * w + w];
         for x in 0..w {
             sum += row[x];
-            let v = sum.abs().min(1.0);
+            let v = if even_odd {
+                // the accumulated value is the winding number inside shapes; fold it for parity
+                let w = sum.abs() % 2.0;
+                if w > 1.0 { 2.0 - w } else { w }
+            } else {
+                sum.abs().min(1.0)
+            };
             out[x] = (v * 255.0 + 0.5) as u8;
         }
     }

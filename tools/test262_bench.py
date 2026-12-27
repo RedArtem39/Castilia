@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import multiprocessing as mp
+import resource
 import os
 import subprocess
 import sys
@@ -33,6 +34,11 @@ def tests(t262: Path):
     return out
 
 
+def limit_memory():
+    # a runaway test must not take the machine down: 3 GB of address space per runner
+    resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30))
+
+
 def run_chunk(job):
     engine, t262, files = job
     results = {}
@@ -43,7 +49,7 @@ def run_chunk(job):
         lst.write_text("\n".join(chunk) + "\n")
         cmd = [str(CASTILIA), t262, str(lst)] if engine == "castilia" else ["node", "--experimental-vm-modules", str(ROOT / "tools/test262_node.js"), t262, str(lst)]
         try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace").stdout
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=900, errors="replace", preexec_fn=limit_memory).stdout
         except subprocess.TimeoutExpired as e:
             out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         for line in out.splitlines():
