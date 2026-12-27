@@ -24,6 +24,17 @@ JavaScript, строит раскладку и отдаёт платформен
 - **Сборка DOM** (`src/js/domgc.rs`): недостижимые отсоединённые узлы собираются, их id переиспользуются
   (страницы, перестраивающие `innerHTML` в цикле, больше не растут без предела).
 
+## Встраивание, вывод и интерактив
+
+`embed::View` — браузинг-контекст в духе Android WebView / GeckoView: загрузка, история,
+ввод (мышь, клавиатура, колесо, текст/IME), фокус и Tab, `:hover/:active/:focus(-visible)`,
+ссылки и формы, прокрутка вьюпорта и `overflow`-контейнеров, `position: sticky`, выделение
+текста и буфер обмена, курсоры. Вывод подключаемый: `Surface` (встроенный программный
+растеризатор `raster`: пути со сглаживанием, рамки, тени, градиенты, клипы, трансформации,
+PNG/GIF/SVG, текст по контурам глифов) или свой `Compositor` (GPU, терминал). Подробно —
+[`docs/embedding.md`](docs/embedding.md). Пример окна (X11 и Win32, без тулкитов):
+`cargo run --release --features host-net --example browser -- URL`.
+
 ## Порт на новую платформу
 
 Всё в `src/platform.rs` и `src/config.rs`:
@@ -60,6 +71,10 @@ JavaScript, строит раскладку и отдаёт платформен
 
 ## Проверка
 
+- `python3 tools/wpt_bench.py collect|chromium|castilia|report` — web-platform-tests (reftest и
+  testharness) в Кастилии и в Chromium (`CHROMIUM=` путь к chrome-headless-shell), проценты по
+  областям; `WPT_RASTER=1` сравнивает картинки своего растеризатора.
+- `python3 tools/test262_bench.py TEST262 OUT` — test262 в Кастилии и в V8 (Node).
 - `cargo test --lib` — модульные тесты; JS-тесты гоняются в AST-, байткод- и нативном режимах.
 - `python3 tools/libcheck.py LIBDIR --mode interp --mode jit` — 21 реальная библиотека
   (React, Vue, Preact, jQuery, Lodash, d3, three.js, mobx, redux, rxjs, zod, katex, formatjs, ...).
