@@ -60,6 +60,8 @@ fn kern(face: &Face, left: GlyphId, right: GlyphId) -> Option<i16> {
 struct Entry {
     font: Rc<Fnt>,
     range: Rc<[(u32, u32)]>,
+    /// `font-feature-settings` from the `@font-face` rule.
+    features: Option<Rc<str>>,
 }
 
 impl Entry {
@@ -252,13 +254,13 @@ impl SystemFont {
                 if let Some(faces) = web.get(name) {
                     Self::web_entries(faces, font.weight, font.italic, font.stretch, &mut out);
                 } else if let Some(generic) = generic_index(name) {
-                    out.push(Entry { font: self.generic(generic, font.weight, font.italic), range: none.clone() });
+                    out.push(Entry { font: self.generic(generic, font.weight, font.italic), range: none.clone(), features: None });
                 } else if let Some(f) = self.named_font(name, font.weight, font.italic) {
-                    out.push(Entry { font: f, range: none.clone() });
+                    out.push(Entry { font: f, range: none.clone(), features: None });
                 }
             }
         }
-        out.push(Entry { font: self.generic(font.family, font.weight, font.italic), range: none });
+        out.push(Entry { font: self.generic(font.family, font.weight, font.italic), range: none, features: None });
         let chain: Rc<[Entry]> = Rc::from(out);
         self.chains.borrow_mut().insert(key, chain.clone());
         chain
@@ -320,7 +322,7 @@ struct Placed {
 }
 
 /// Enabled GSUB features with their values: browser defaults, then the page's changes.
-fn feature_set(font: &Font, letter_spacing: f32) -> Vec<(Tag, u32)> {
+fn feature_set(font: &Font, letter_spacing: f32, face_features: Option<&str>) -> Vec<(Tag, u32)> {
     let mut set: Vec<(Tag, u32)> = Vec::new();
     let mut put = |tag: &str, v: u32| {
         let t = Tag::from_bytes_lossy(tag.as_bytes());
@@ -338,7 +340,7 @@ fn feature_set(font: &Font, letter_spacing: f32) -> Vec<(Tag, u32)> {
             put(t, 0);
         }
     }
-    if let Some(f) = &font.features {
+    for f in face_features.into_iter().chain(font.features.as_deref()) {
         for kv in f.split(',') {
             if let Some((k, v)) = kv.split_once('=') {
                 put(k, v.parse().unwrap_or(1));
@@ -446,9 +448,8 @@ fn missing_advance(character: char, size: f32) -> f32 {
 fn place(chain: &[Entry], text: &str, font: &Font, letter_spacing: f32) -> (Vec<Placed>, f32) {
     let size = font.size;
     let instances: Vec<Option<Face<'static>>> = chain.iter().map(|e| e.font.variable.then(|| e.font.instance(font.weight, size))).collect();
-    let features = feature_set(font, letter_spacing);
-    let kerning = features.iter().find(|(t, _)| t.to_bytes() == *b"kern").is_none_or(|(_, v)| *v != 0);
-    let plain_set = font.features.is_none() && letter_spacing == 0.0;
+    let base_features = feature_set(font, letter_spacing, None);
+    let plain_style = font.features.is_none() && letter_spacing == 0.0;
     let mut out = Vec::new();
     let mut x = 0.0f32;
     let chars: Vec<char> = text.chars().collect();
@@ -468,10 +469,20 @@ fn place(chain: &[Entry], text: &str, font: &Font, letter_spacing: f32) -> (Vec<
             end += 1;
         }
         let f = &chain[i].font;
+        let own;
+        let features = match &chain[i].features {
+            Some(ff) => {
+                own = feature_set(font, letter_spacing, Some(ff));
+                &own
+            }
+            None => &base_features,
+        };
+        let plain_set = plain_style && chain[i].features.is_none();
+        let kerning = features.iter().find(|(t, _)| t.to_bytes() == *b"kern").is_none_or(|(_, v)| *v != 0);
         let face = instances[i].as_ref().unwrap_or(&f.face);
         let mut glyphs: Vec<GlyphId> = chars[k..end].iter().filter_map(|&ch| face.glyph_index(ch)).collect();
         if !plain_set || face.tables().gsub.is_some() {
-            substitute(face, &mut glyphs, &features);
+            substitute(face, &mut glyphs, features);
         }
         let scale = size / f.upem;
         let mut prev: Option<GlyphId> = None;
@@ -533,7 +544,7 @@ impl FontMetrics for SystemFont {
             weight: face.weight,
             italic: face.italic,
             stretch: face.stretch,
-            entry: Entry { font: Rc::new(font), range },
+            entry: Entry { font: Rc::new(font), range, features: face.features.as_deref().map(Rc::from) },
             range: face.unicode_range.clone(),
         });
         self.chains.borrow_mut().clear();

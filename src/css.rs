@@ -734,6 +734,8 @@ pub struct FontFace {
     pub stretch: (u16, u16),
     /// `unicode-range` as inclusive code point ranges; empty means every character.
     pub unicode_range: Vec<(u32, u32)>,
+    /// `font-feature-settings` descriptor as "tag=v,..." (applied before the element's own settings).
+    pub features: Option<String>,
 }
 
 impl FontFace {
@@ -1196,6 +1198,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
     let mut italic = false;
     let mut stretch = (100, 100);
     let mut unicode_range = Vec::new();
+    let mut features = None;
     for d in parse_declarations(body) {
         let v = d.value.trim();
         match d.name.as_str() {
@@ -1237,6 +1240,11 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
                     _ => stretch,
                 };
             }
+            "font-feature-settings" => {
+                if let Some(f) = parse_feature_settings(v) {
+                    features = f.map(|f| f.to_string());
+                }
+            }
             "unicode-range" => {
                 for r in split_commas(v) {
                     let r = r.trim().trim_start_matches(['U', 'u']).trim_start_matches('+');
@@ -1257,7 +1265,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
     if sources.is_empty() {
         return None;
     }
-    Some(FontFace { family, sources, weight, italic, stretch, unicode_range })
+    Some(FontFace { family, sources, weight, italic, stretch, unicode_range, features })
 }
 
 // ---- @supports -----------------------------------------------------------

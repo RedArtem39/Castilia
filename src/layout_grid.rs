@@ -774,7 +774,9 @@ impl<'a> Ctx<'a> {
             let replaced = self.is_replaced(cell.bx);
             let mut out = cell.out;
             // vertical stretch
-            if matches!(align, Align::Normal | Align::Stretch | Align::Auto) && st.height.is_auto() && !replaced {
+            // `normal` behaves as `start` for items with a preferred aspect ratio
+            let ratio_normal = st.aspect_ratio.is_some() && matches!(align, Align::Normal | Align::Auto);
+            if matches!(align, Align::Normal | Align::Stretch | Align::Auto) && st.height.is_auto() && !replaced && !ratio_normal {
                 let target = (area_h - m.t - m.b).max(0.0);
                 // stretching sets the height to the area even below the content height (the
                 // automatic minimum only applies across `auto` tracks, which already fit the content)
