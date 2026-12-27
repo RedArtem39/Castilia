@@ -155,16 +155,18 @@ fn real_main() -> i32 {
             "reftest" | "raster" => {
                 let Some(dir) = &out_dir else { return 2 };
                 let viewport = Viewport::new(800.0, 600.0);
+                let mut scroll = (0.0, 0.0);
                 let display = match loaded.page.as_mut() {
                     Some(p) => {
                         // `reftest-wait` tests finish in timers; let a little virtual time pass
-                        let mut d = p.render_viewport(viewport, &fonts);
+                        let mut d = clamp_scroll(p, p.render_viewport(viewport, &fonts), viewport, &fonts);
                         for _ in 0..3 {
                             if !p.advance_time(100.0) {
                                 break;
                             }
-                            d = p.render_viewport(viewport, &fonts);
+                            d = clamp_scroll(p, p.render_viewport(viewport, &fonts), viewport, &fonts);
                         }
+                        scroll = p.document.scroll.get(&p.document.root).copied().unwrap_or((0.0, 0.0));
                         d
                     }
                     None => loaded.display,
@@ -187,11 +189,20 @@ fn real_main() -> i32 {
                     }
                     let mut glyphs = castilia::raster::GlyphCache::new();
                     let mut px = castilia::raster::Pixmap::new(800, 600);
-                    castilia::raster::Painter { glyphs: &fonts, metrics: &fonts, images: &cache, cache: &mut glyphs }.paint(&display, &mut px, (0.0, 0.0));
+                    castilia::raster::Painter { glyphs: &fonts, metrics: &fonts, images: &cache, cache: &mut glyphs }.paint(&display, &mut px, scroll);
                     (dir.join(format!("{index}.png")), castilia::raster::encode::png(&px))
                 } else {
                     let resources: Vec<svg::Resource> = images.resources.iter().map(|r| svg::Resource { url: &r.url, mime: r.mime, bytes: &r.bytes }).collect();
-                    (dir.join(format!("{index}.svg")), svg::to_svg(&display, &fonts, &resources, 600.0, &fonts.svg_font_css()).into_bytes())
+                    let mut text = svg::to_svg(&display, &fonts, &resources, 600.0, &fonts.svg_font_css());
+                    if scroll != (0.0, 0.0) {
+                        // show the scrolled viewport: shift everything after the background
+                        if let Some(at) = text.find("<rect width=\"100%\" height=\"100%\"").and_then(|i| text[i..].find("/>").map(|j| i + j + 2)) {
+                            text.insert_str(at, &format!("<g transform=\"translate({} {})\">", -scroll.0, -scroll.1));
+                            let end = text.rfind("</svg>").unwrap_or(text.len());
+                            text.insert_str(end, "</g>");
+                        }
+                    }
+                    (dir.join(format!("{index}.svg")), text.into_bytes())
                 };
                 if let Err(e) = fs::write(&out, bytes) {
                     println!("WPTERROR {rel} write: {e}");
@@ -221,4 +232,26 @@ fn real_main() -> i32 {
         }
     }
     0
+}
+
+/// Tell scripts how far they may scroll and clamp offsets to the laid-out page (what a View does
+/// after each layout).
+fn clamp_scroll(p: &mut castilia::Page, d: castilia::DisplayList, viewport: Viewport, fonts: &font::SystemFont) -> castilia::DisplayList {
+    let root = p.document.root;
+    let mut limits = std::collections::BTreeMap::new();
+    limits.insert(root, ((d.width - viewport.width).max(0.0), (d.height - viewport.height).max(0.0)));
+    for s in &d.scrollers {
+        limits.insert(s.node, s.max_scroll());
+    }
+    let mut changed = false;
+    for (k, v) in p.document.scroll.iter_mut() {
+        let (mx, my) = limits.get(k).copied().unwrap_or((0.0, 0.0));
+        let c = (v.0.clamp(0.0, mx), v.1.clamp(0.0, my));
+        if c != *v {
+            *v = c;
+            changed = true;
+        }
+    }
+    p.set_scroll_limits(limits);
+    if changed { p.render_viewport(viewport, fonts) } else { d }
 }

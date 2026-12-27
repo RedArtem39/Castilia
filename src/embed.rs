@@ -1591,6 +1591,21 @@ mod tests {
     }
 
     #[test]
+    fn relative_paints_over_later_siblings() {
+        let (mut v, _, _) = view(&[("http://t/r.html", "<style>body{margin:0}#h{position:relative;top:100px;height:30px;background:#ff0000}.c{height:2000px;background:#0000ff}</style><div id=h></div><div class=c></div>")]);
+        assert_eq!(color_at(&mut v, 10, 110), 0xffff0000);
+    }
+
+    #[test]
+    fn sticky_header_stays_in_view() {
+        let (mut v, _, _) = view(&[("http://t/st.html", "<style>body{margin:0}#h{position:sticky;top:0;height:30px;background:#ff0000}.c{height:2000px;background:#0000ff}</style><div style='height:50px'></div><div id=h></div><div class=c></div>")]);
+        assert_eq!(color_at(&mut v, 10, 60), 0xffff0000);
+        v.scroll_to(0.0, 500.0);
+        assert_eq!(color_at(&mut v, 10, 5), 0xffff0000, "stuck at the top");
+        assert_eq!(color_at(&mut v, 10, 40), 0xff0000ff);
+    }
+
+    #[test]
     fn fragment_links_scroll_without_reload() {
         let (mut v, _, req) = view(&[("http://t/p.html", "<style>body{margin:0}a{display:block;height:20px}div{height:1000px}</style><a href=#end>jump</a><div></div><p id=end>end</p><div></div>")]);
         let before = req.borrow().len();

@@ -320,7 +320,32 @@ fn shift_y(ev: InputEvent, dy: f32) -> InputEvent {
     }
 }
 
+/// `browser --shot URL OUT.png [W H]`: load headlessly and write the viewport with the engine's
+/// own rasterizer (no window system needed).
+fn shot(args: &[String]) {
+    let url = to_url(&args[2]);
+    let w: f32 = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(1280.0);
+    let h: f32 = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(800.0);
+    let mut view = View::new(AnyFetcher(net::HostFetcher::new()), font::SystemFont::new().expect("fonts"), Box::new(castilia::embed::DefaultDelegate), w, h);
+    let t = std::time::Instant::now();
+    view.load_url(&url);
+    // let timers and animation frames run like a second of real time
+    for _ in 0..60 {
+        view.tick(16.0);
+    }
+    let mut out = Offscreen(Pixmap::new(w as usize, h as usize));
+    view.paint(&mut out);
+    std::fs::write(&args[3], castilia::raster::encode::png(&out.0)).expect("write");
+    eprintln!("{} in {:?}, page height {}", view.url(), t.elapsed(), view.display_list().height);
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--shot") && args.len() >= 4 {
+        let h = std::thread::Builder::new().stack_size(256 << 20).spawn(move || shot(&args)).unwrap();
+        h.join().unwrap();
+        return;
+    }
     let start = std::env::args().nth(1).unwrap_or_else(|| String::from("https://example.com/"));
     // deep layouts and scripts want a big stack
     let h = std::thread::Builder::new().stack_size(256 << 20).spawn(move || platform::run(&start)).unwrap();

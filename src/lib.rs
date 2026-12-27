@@ -106,7 +106,7 @@ pub(crate) fn render_document(document: &Document, sheet: &css::StyleSheet, view
     let mut first = layout::layout(document, &styles, viewport, fonts);
     if !sheet.has_container {
         find_scrollers(document, &styles, &mut first);
-        return first;
+        return with_sticky(document, &styles, viewport, fonts, first);
     }
     // Container queries depend on laid-out sizes: restyle with the sizes from the first pass.
     let sizes: alloc::collections::BTreeMap<NodeId, (f32, f32)> = first.container_sizes.iter().map(|&(id, w, h)| (id, (w, h))).collect();
@@ -117,7 +117,19 @@ pub(crate) fn render_document(document: &Document, sheet: &css::StyleSheet, view
     let styles = css::compute_styles_with(document, sheet, viewport, &sizes);
     let mut list = layout::layout(document, &styles, viewport, fonts);
     find_scrollers(document, &styles, &mut list);
-    list
+    with_sticky(document, &styles, viewport, fonts, list)
+}
+
+/// Lay out again with sticky offsets when the page has stuck boxes.
+fn with_sticky(document: &Document, styles: &css::Styles, viewport: Viewport, fonts: &dyn FontMetrics, list: DisplayList) -> DisplayList {
+    let offsets = layout::sticky_offsets(document, styles, viewport, &list);
+    if offsets.is_empty() {
+        return list;
+    }
+    let mut second = layout::layout_sticky(document, styles, viewport, fonts, Some(&offsets));
+    second.scrollers = list.scrollers;
+    second.cursors = list.cursors;
+    second
 }
 
 /// Record the scroll containers of a laid-out page with the size of their content, measured from
@@ -228,5 +240,6 @@ mod tests {
         assert!(list.commands.iter().any(|c| matches!(c, Command::Text { text, color: 0xff123456, .. } if text == "Привет")));
     }
 }
+
 
 

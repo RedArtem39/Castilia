@@ -467,6 +467,9 @@ pub(crate) struct Out {
     pub collapses_through: bool,
     /// Stacking order if this box paints as its own layer.
     pub z: Option<i32>,
+    /// Positioned with `z-index: auto`: the box paints in the positioned phase (above in-flow
+    /// content painted later in tree order) but is not a stacking context for its descendants.
+    pub z_auto: bool,
     pub float_bottom: f32,
 }
 
@@ -493,6 +496,13 @@ impl Out {
             }
             p.translate(dx, dy);
             self.layers.push((z, p));
+        } else if child.z_auto {
+            paint.translate(dx, dy);
+            self.layers.push((0, paint));
+            for (z, mut lp) in child.layers.drain(..) {
+                lp.translate(dx, dy);
+                self.layers.push((z, lp));
+            }
         } else {
             self.paint.append(paint, dx, dy);
             for (z, mut lp) in child.layers.drain(..) {
@@ -591,6 +601,8 @@ pub(crate) struct Ctx<'a> {
     pub containers: Vec<(NodeId, f32, f32)>,
     /// Set while painting a fieldset with a legend: (gap start x, gap end x, border top offset).
     pub fieldset_gap: Option<(f32, f32, f32)>,
+    /// Offsets of `position: sticky` boxes computed from a previous layout pass.
+    pub sticky: Option<&'a alloc::collections::BTreeMap<NodeId, (f32, f32)>>,
 }
 
 pub(crate) const MAX_DEPTH: usize = 90;
@@ -623,7 +635,13 @@ impl Box4 {
 
 /// Lay out the document. `viewport` supplies the width available to the root box.
 pub fn layout(doc: &Document, styles: &Styles, viewport: Viewport, fonts: &dyn FontMetrics) -> DisplayList {
+    layout_sticky(doc, styles, viewport, fonts, None)
+}
+
+/// [`layout`] with the offsets of sticky boxes (from [`sticky_offsets`] on a first pass).
+pub fn layout_sticky(doc: &Document, styles: &Styles, viewport: Viewport, fonts: &dyn FontMetrics, sticky: Option<&alloc::collections::BTreeMap<NodeId, (f32, f32)>>) -> DisplayList {
     let mut ctx = Ctx {
+        sticky,
         doc,
         st: styles,
         fonts,
@@ -1283,8 +1301,17 @@ impl<'a> Ctx<'a> {
         }
         if positioned && s.z_index.is_some() {
             out.z = s.z_index;
+        } else if matches!(s.position, Position::Relative | Position::Sticky) && out.z.is_none() && !is_root {
+            out.z_auto = true;
         }
         let mut shift = (0.0, 0.0);
+        if s.position == Position::Sticky
+            && bx.pseudo == 0
+            && let Some(o) = self.sticky.and_then(|m| m.get(&bx.id))
+        {
+            shift.0 += o.0;
+            shift.1 += o.1;
+        }
         if s.position == Position::Relative {
             let l = s.left.resolve(a.avail_w);
             let r = s.right.resolve(a.avail_w);
@@ -1745,4 +1772,64 @@ impl<'a> Ctx<'a> {
         fl.list.push(FloatBox { x0: x, x1: x + outer_w, y0: y, y1: y + outer_h, left: is_left });
         (out, x - fox + m.l, y + m.t)
     }
+}
+
+/// Where `position: sticky` boxes stick, given a layout without sticky offsets: each box moves to
+/// stay `top`/`bottom`/`left`/`right` inside its nearest scrollport (the viewport or an overflow
+/// container) without leaving its containing block.
+pub fn sticky_offsets(doc: &Document, styles: &Styles, viewport: Viewport, list: &DisplayList) -> alloc::collections::BTreeMap<NodeId, (f32, f32)> {
+    let mut out = alloc::collections::BTreeMap::new();
+    let mut boxes: alloc::collections::BTreeMap<NodeId, Rect> = alloc::collections::BTreeMap::new();
+    for h in &list.hit_regions {
+        boxes.entry(h.node).or_insert(h.rect);
+    }
+    let (sx, sy) = doc.scroll.get(&doc.root).copied().unwrap_or((0.0, 0.0));
+    for (&id, &r) in &boxes {
+        if id >= doc.nodes.len() || styles.get(id).position != Position::Sticky {
+            continue;
+        }
+        let s = styles.get(id);
+        // nearest scroll container ancestor, else the viewport
+        let mut area = Rect { x: sx, y: sy, width: viewport.width, height: viewport.height };
+        let mut cur = doc.nodes[id].parent;
+        while let Some(p) = cur {
+            if let Some(sc) = list.scrollers.iter().find(|sc| sc.node == p) {
+                area = sc.port;
+                break;
+            }
+            cur = doc.nodes[p].parent;
+        }
+        // containing block: the parent's content box
+        let Some(parent) = doc.nodes[id].parent else { continue };
+        let Some(&pr) = boxes.get(&parent) else { continue };
+        let ps = styles.get(parent);
+        let bw = |i: usize| if ps.border_style[i].visible() { ps.border_width[i] } else { 0.0 };
+        let pad = |i: usize| ps.padding[i].resolve(pr.width).unwrap_or(0.0);
+        let cb = Rect { x: pr.x + bw(3) + pad(3), y: pr.y + bw(0) + pad(0), width: (pr.width - bw(1) - bw(3) - pad(1) - pad(3)).max(0.0), height: (pr.height - bw(0) - bw(2) - pad(0) - pad(2)).max(0.0) };
+        let (mut dx, mut dy) = (0.0f32, 0.0f32);
+        if let Some(t) = s.top.resolve(area.height) {
+            if r.y < area.y + t {
+                dy = (area.y + t - r.y).min((cb.y + cb.height - r.y - r.height).max(0.0));
+            }
+        } else if let Some(b) = s.bottom.resolve(area.height) {
+            let limit = area.y + area.height - b;
+            if r.y + r.height > limit {
+                dy = -((r.y + r.height - limit).min((r.y - cb.y).max(0.0)));
+            }
+        }
+        if let Some(l) = s.left.resolve(area.width) {
+            if r.x < area.x + l {
+                dx = (area.x + l - r.x).min((cb.x + cb.width - r.x - r.width).max(0.0));
+            }
+        } else if let Some(rr) = s.right.resolve(area.width) {
+            let limit = area.x + area.width - rr;
+            if r.x + r.width > limit {
+                dx = -((r.x + r.width - limit).min((r.x - cb.x).max(0.0)));
+            }
+        }
+        if dx != 0.0 || dy != 0.0 {
+            out.insert(id, (dx, dy));
+        }
+    }
+    out
 }
