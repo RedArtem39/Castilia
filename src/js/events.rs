@@ -43,8 +43,9 @@ pub fn setup(it: &mut Interp) {
     let ep = it.protos().event.clone();
     it.def_method(&ep, "preventDefault", 0, |it, c| {
         if let Value::Obj(o) = &c.this {
-            if it.get_str(&c.this, "cancelable")?.truthy() {
+            if it.get_str(&c.this, "cancelable")?.truthy() && !it.get_str(&c.this, "__passive")?.truthy() {
                 it.define_data(o, Key::str("defaultPrevented"), Value::Bool(true), HIDDEN);
+                it.define_data(o, Key::str("returnValue"), Value::Bool(false), HIDDEN);
             }
         }
         Ok(Value::Undefined)
@@ -69,6 +70,13 @@ pub fn setup(it: &mut Interp) {
     });
     it.def_method(&ep, "initEvent", 3, |it, c| {
         if let Value::Obj(o) = &c.this {
+            if it.get_str(&c.this, "__dispatching")?.truthy() {
+                return Ok(Value::Undefined);
+            }
+            it.define_data(o, Key::str("__uninit"), Value::Bool(false), HIDDEN);
+            it.define_data(o, Key::str("defaultPrevented"), Value::Bool(false), ALL);
+            it.define_data(o, Key::str("__stop"), Value::Bool(false), HIDDEN);
+            it.define_data(o, Key::str("__stopi"), Value::Bool(false), HIDDEN);
             let t = it.arg_str(c, 0)?;
             it.define_data(o, Key::str("type"), Value::Str(t), HIDDEN);
             it.define_data(o, Key::str("bubbles"), Value::Bool(c.arg(1).truthy()), HIDDEN);
@@ -81,6 +89,7 @@ pub fn setup(it: &mut Interp) {
     }
     // constructors, one prototype per class chained through Event
     let mut base = ep.clone();
+    let mut ctors: alloc::collections::BTreeMap<&str, Obj> = alloc::collections::BTreeMap::new();
     for (name, _defaults) in EVENT_CLASSES {
         let proto = if *name == "Event" { ep.clone() } else { it.alloc(Object::new(Some(ep.clone()), Class::Plain)) };
         if *name == "UIEvent" {
@@ -88,7 +97,24 @@ pub fn setup(it: &mut Interp) {
         }
         let ctor = it.make_ctor(name, 2, event_ctor, &proto);
         it.protos.as_mut().unwrap().extra.insert(name, proto.clone());
-        let _ = ctor;
+        ctors.insert(name, ctor);
+    }
+    let ev_ctor = ctors["Event"].clone();
+    for (i, n) in ["NONE", "CAPTURING_PHASE", "AT_TARGET", "BUBBLING_PHASE"].iter().enumerate() {
+        it.define_data(&ev_ctor, Key::str(n), Value::Num(i as f64), 0);
+    }
+    for (name, c) in ctors.iter() {
+        if *name == "Event" {
+            continue;
+        }
+        let parent = match *name {
+            "MouseEvent" | "KeyboardEvent" | "FocusEvent" | "InputEvent" | "TouchEvent" | "CompositionEvent" => "UIEvent",
+            "PointerEvent" | "WheelEvent" | "DragEvent" => "MouseEvent",
+            _ => "Event",
+        };
+        if let Some(pc) = ctors.get(parent) {
+            c.borrow_mut().proto = Some(pc.clone());
+        }
     }
     // MouseEvent/KeyboardEvent... inherit UIEvent
     for name in ["MouseEvent", "KeyboardEvent", "FocusEvent", "InputEvent", "TouchEvent", "CompositionEvent"] {
@@ -113,11 +139,23 @@ pub fn setup(it: &mut Interp) {
         it.def_method(&target, "removeEventListener", 2, remove_listener);
         it.def_method(&target, "dispatchEvent", 1, |it, c| {
             let Value::Obj(ev) = c.arg(0) else { return it.type_error("parameter 1 is not of type 'Event'") };
-            let r = it.dispatch_event_obj(&c.this, &ev)?;
-            Ok(Value::Bool(r))
+            let ev_v = Value::Obj(ev.clone());
+            if it.get_str(&ev_v, "__uninit")?.truthy() || it.get_str(&ev_v, "__dispatching")?.truthy() {
+                return Err(it.error_ctl("InvalidStateError", "The event is already being dispatched or was not initialized."));
+            }
+            let this = this_or_global(it, c);
+            it.define_data(&ev, Key::str("isTrusted"), Value::Bool(false), ALL);
+            it.define_data(&ev, Key::str("__dispatching"), Value::Bool(true), HIDDEN);
+            let r = it.dispatch_event_obj(&this, &ev);
+            it.define_data(&ev, Key::str("__dispatching"), Value::Bool(false), HIDDEN);
+            Ok(Value::Bool(r?))
         });
     }
     setup_mutation_observer(it);
+}
+
+fn this_or_global(it: &Interp, c: &Call) -> Value {
+    if c.this.is_nullish() { Value::Obj(it.global.clone()) } else { c.this.clone() }
 }
 
 fn event_ctor(it: &mut Interp, c: &Call) -> Res {
@@ -158,7 +196,28 @@ impl Interp {
                 self.define_data(ev, Key::str(k), Value::Num(*v), ALL);
             }
         }
+        if matches!(class, "UIEvent" | "MouseEvent" | "PointerEvent" | "WheelEvent" | "KeyboardEvent" | "InputEvent" | "FocusEvent" | "TouchEvent" | "DragEvent" | "CompositionEvent") {
+            self.define_data(ev, Key::str("view"), Value::Null, ALL);
+            self.define_data(ev, Key::str("detail"), Value::Num(0.0), ALL);
+            self.define_data(ev, Key::str("which"), Value::Num(0.0), ALL);
+        }
+        if matches!(class, "PointerEvent" | "WheelEvent" | "DragEvent") {
+            for k in ["screenX", "screenY", "clientX", "clientY", "pageX", "pageY", "offsetX", "offsetY", "movementX", "movementY", "button", "buttons"] {
+                self.define_data(ev, Key::str(k), Value::Num(0.0), ALL);
+            }
+            self.define_data(ev, Key::str("relatedTarget"), Value::Null, ALL);
+        }
+        if class == "MouseEvent" {
+            self.define_data(ev, Key::str("movementX"), Value::Num(0.0), ALL);
+            self.define_data(ev, Key::str("movementY"), Value::Num(0.0), ALL);
+        }
         match class {
+            "CompositionEvent" => self.define_data(ev, Key::str("data"), Value::str(""), ALL),
+            "InputEvent" => {
+                self.define_data(ev, Key::str("data"), Value::Null, ALL);
+                self.define_data(ev, Key::str("inputType"), Value::str(""), ALL);
+                self.define_data(ev, Key::str("dataTransfer"), Value::Null, ALL);
+            }
             "CustomEvent" => self.define_data(ev, Key::str("detail"), Value::Null, ALL),
             "MessageEvent" | "InputEvent" | "ErrorEvent" | "PopStateEvent" | "ClipboardEvent" | "PromiseRejectionEvent" => {
                 for k in ["data", "origin", "lastEventId", "source", "state", "inputType", "message", "error", "reason", "promise", "clipboardData"] {
@@ -295,7 +354,7 @@ impl Interp {
             .map(|l| (l.id, l.cb.clone(), l.once, l.passive))
             .collect();
         let ev_v = Value::Obj(ev.clone());
-        for (id, cb, once, _passive) in snapshot {
+        for (id, cb, once, passive) in snapshot {
             if !self.dom.listeners.iter().any(|l| l.id == id) {
                 continue;
             }
@@ -304,6 +363,7 @@ impl Interp {
             }
             self.define_data(ev, Key::str("currentTarget"), current.clone(), ALL);
             self.dispatch_count += 1;
+            self.define_data(ev, Key::str("__passive"), Value::Bool(passive), HIDDEN);
             let r = if cb.as_obj().is_some_and(|o| o.is_callable()) {
                 self.call(&cb, current.clone(), &[ev_v.clone()])
             } else if let Value::Obj(_) = &cb {
@@ -312,6 +372,7 @@ impl Interp {
             } else {
                 Ok(Value::Undefined)
             };
+            self.define_data(ev, Key::str("__passive"), Value::Bool(false), HIDDEN);
             match r {
                 Ok(_) => {}
                 Err(Ctl::Throw(e)) => self.report_error(&e),
@@ -553,27 +614,47 @@ fn setup_mutation_observer(it: &mut Interp) {
     it.protos.as_mut().unwrap().extra.insert("mutation_observer", proto);
 }
 
-fn parse_listener_opts(it: &mut Interp, v: &Value) -> Res<(bool, bool, bool, Option<Value>)> {
+fn parse_listener_opts(it: &mut Interp, v: &Value) -> Res<(bool, bool, Option<bool>, Option<Value>)> {
     match v {
         Value::Obj(_) => {
             let capture = it.get_str(v, "capture")?.truthy();
             let once = it.get_str(v, "once")?.truthy();
-            let passive = it.get_str(v, "passive")?.truthy();
+            let pv = it.get_str(v, "passive")?;
+            let passive = if pv.is_undefined() { None } else { Some(pv.truthy()) };
             let signal = it.get_str(v, "signal")?;
             Ok((capture, once, passive, if signal.is_nullish() { None } else { Some(signal) }))
         }
-        v => Ok((v.truthy(), false, false, None)),
+        v => Ok((v.truthy(), false, None, None)),
     }
 }
 
+fn default_passive_target(it: &mut Interp, v: &Value) -> bool {
+    let Value::Obj(o) = v else { return false };
+    if Rc::ptr_eq(&o.0, &it.global.0) {
+        return true;
+    }
+    let id = match o.borrow().class {
+        Class::Node(id) => id,
+        _ => return false,
+    };
+    let Some(d) = it.doc() else { return false };
+    id == d.root || matches!(d.nodes[id].tag(), Some("html") | Some("body")) && d.is_connected(id)
+}
+
 fn add_listener(it: &mut Interp, c: &Call) -> Res {
-    let Some(key) = it.listener_key(&c.this) else { return Ok(Value::Undefined) };
+    let this = this_or_global(it, c);
+    let Some(key) = it.listener_key(&this) else { return Ok(Value::Undefined) };
     let ty = it.arg_str(c, 0)?;
     let cb = c.arg(1);
     if !matches!(cb, Value::Obj(_)) {
         return Ok(Value::Undefined);
     }
     let (capture, once, passive, signal) = parse_listener_opts(it, &c.arg(2))?;
+    let passive = match passive {
+        Some(p) => p,
+        // touch/wheel listeners on window, document, <html> and <body> are passive by default
+        None => matches!(&*ty, "touchstart" | "touchmove" | "wheel" | "mousewheel") && default_passive_target(it, &this),
+    };
     if it.dom.listeners.iter().any(|l| l.key == key && !l.removed && l.ty == ty && l.capture == capture && strict_equals(&l.cb, &cb)) {
         return Ok(Value::Undefined);
     }
@@ -598,7 +679,8 @@ fn add_listener(it: &mut Interp, c: &Call) -> Res {
 }
 
 fn remove_listener(it: &mut Interp, c: &Call) -> Res {
-    let Some(key) = it.listener_key(&c.this) else { return Ok(Value::Undefined) };
+    let this = this_or_global(it, c);
+    let Some(key) = it.listener_key(&this) else { return Ok(Value::Undefined) };
     let ty = it.arg_str(c, 0)?;
     let cb = c.arg(1);
     let (capture, _, _, _) = parse_listener_opts(it, &c.arg(2))?;

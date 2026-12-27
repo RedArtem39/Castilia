@@ -352,7 +352,7 @@ impl Interp {
                 self.dom.selector_cache.insert(s.to_string(), rc.clone());
                 Ok(rc)
             }
-            None => Err(self.error_ctl("SyntaxError", &format!("'{s}' is not a valid selector"))),
+            None => Err(self.error_ctl("DOM:SyntaxError", &format!("'{s}' is not a valid selector"))),
         }
     }
 

@@ -69,12 +69,41 @@ impl Interp {
     }
 
     pub fn make_error(&mut self, kind: &str, msg: &str) -> Value {
+        if let Some(k) = kind.strip_prefix("DOM:") {
+            if let Some(v) = self.dom_exception(k, msg) {
+                return v;
+            }
+        }
+        if !self.protos().error_kinds.contains_key(kind) && kind != "Error" {
+            if let Some(v) = self.dom_exception(kind, msg) {
+                return v;
+            }
+        }
         let proto = self.protos().error_kinds.get(kind).cloned().unwrap_or_else(|| self.protos().error.clone());
         let o = self.alloc(Object::new(Some(proto), Class::Error));
         self.define_data(&o, self.names.message.clone(), Value::str(msg), HIDDEN);
         let stack = format!("{kind}: {msg}\n    at <anonymous>");
         self.define_data(&o, self.names.stack.clone(), Value::string(stack), HIDDEN);
         Value::Obj(o)
+    }
+
+    /// A `DOMException` named `kind` (IndexSizeError, HierarchyRequestError, ...), built on the prelude's class.
+    fn dom_exception(&mut self, kind: &str, msg: &str) -> Option<Value> {
+        let g = Value::Obj(self.global.clone());
+        let ctor = self.get_str(&g, "DOMException").ok()?;
+        let proto = match self.get_str(&ctor, "prototype").ok()? {
+            Value::Obj(p) => p,
+            _ => return None,
+        };
+        let o = self.alloc(Object::new(Some(proto), Class::Error));
+        self.define_data(&o, self.names.message.clone(), Value::str(msg), HIDDEN);
+        self.define_data(&o, Key::str("name"), Value::str(kind), HIDDEN);
+        const CODES: &[(&str, f64)] = &[("IndexSizeError", 1.0), ("HierarchyRequestError", 3.0), ("WrongDocumentError", 4.0), ("InvalidCharacterError", 5.0), ("NoModificationAllowedError", 7.0), ("NotFoundError", 8.0), ("NotSupportedError", 9.0), ("InUseAttributeError", 10.0), ("InvalidStateError", 11.0), ("SyntaxError", 12.0), ("InvalidModificationError", 13.0), ("NamespaceError", 14.0), ("InvalidAccessError", 15.0), ("TypeMismatchError", 17.0), ("SecurityError", 18.0), ("NetworkError", 19.0), ("AbortError", 20.0), ("URLMismatchError", 21.0), ("QuotaExceededError", 22.0), ("TimeoutError", 23.0), ("InvalidNodeTypeError", 24.0), ("DataCloneError", 25.0)];
+        let code = CODES.iter().find(|(n, _)| *n == kind).map_or(0.0, |c| c.1);
+        self.define_data(&o, Key::str("code"), Value::Num(code), HIDDEN);
+        let stack = format!("{kind}: {msg}\n    at <anonymous>");
+        self.define_data(&o, self.names.stack.clone(), Value::string(stack), HIDDEN);
+        Some(Value::Obj(o))
     }
 
     pub fn error_ctl(&mut self, kind: &str, msg: &str) -> Ctl {

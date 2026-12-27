@@ -377,7 +377,7 @@ fn setup_node(it: &mut Interp, p: &Obj) {
         if it.dom()?.nodes[old].parent != Some(parent) {
             return Err(it.error_ctl("NotFoundError", "The node to be replaced is not a child of this node."));
         }
-        check_insert(it, parent, new)?;
+        check_insert_set(it, parent, &[new], Some(old))?;
         let next = {
             let (l, pos) = siblings(it, old);
             l.get(pos + 1).copied()
@@ -447,13 +447,111 @@ fn setup_node(it: &mut Interp, p: &Obj) {
     it.def_method(p, "lookupNamespaceURI", 1, |_, _| Ok(Value::Null));
 }
 
+fn bad_name_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\x0c' | '\r' | ' ' | '\0' | '/' | '>')
+}
+
+/// DOM "valid attribute local name" (and namespace prefix): non-empty, no ASCII whitespace, NUL, '/', '>' ('=' too for attributes).
+fn valid_attr_name(n: &str) -> bool {
+    !n.is_empty() && !n.chars().any(|ch| bad_name_char(ch) || ch == '=')
+}
+
+/// DOM "valid element local name".
+fn valid_element_name(n: &str) -> bool {
+    let mut cs = n.chars();
+    let Some(first) = cs.next() else { return false };
+    if first.is_ascii_alphabetic() {
+        return !cs.any(bad_name_char);
+    }
+    if !(first == ':' || first == '_' || !first.is_ascii()) {
+        return false;
+    }
+    cs.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | ':' | '_') || !ch.is_ascii())
+}
+
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
+
+/// DOM "validate and extract" for *NS methods; returns (namespace, prefix, local name).
+fn validate_and_extract(it: &mut Interp, ns: &Value, qname: &str, element: bool) -> Res<(Option<String>, Option<String>, String)> {
+    let ns = if ns.is_nullish() { None } else { Some(it.to_str(ns)?.to_string()).filter(|s| !s.is_empty()) };
+    let (prefix, local) = match qname.split_once(':') {
+        Some((p, l)) => (Some(p.to_string()), l.to_string()),
+        None => (None, qname.to_string()),
+    };
+    if let Some(p) = &prefix {
+        if p.is_empty() || p.chars().any(bad_name_char) {
+            return Err(it.error_ctl("InvalidCharacterError", "The qualified name provided is not a valid name."));
+        }
+    }
+    let ok = if element { valid_element_name(&local) } else { valid_attr_name(&local) };
+    if !ok {
+        return Err(it.error_ctl("InvalidCharacterError", "The qualified name provided is not a valid name."));
+    }
+    let nsr = ns.as_deref();
+    if prefix.is_some() && nsr.is_none() {
+        return Err(it.error_ctl("NamespaceError", "A namespace is required to use a prefix."));
+    }
+    if prefix.as_deref() == Some("xml") && nsr != Some(XML_NS) {
+        return Err(it.error_ctl("NamespaceError", "The xml prefix requires the XML namespace."));
+    }
+    let xmlnsish = qname == "xmlns" || prefix.as_deref() == Some("xmlns");
+    if xmlnsish != (nsr == Some(XMLNS_NS)) {
+        return Err(it.error_ctl("NamespaceError", "xmlns names require the XMLNS namespace and vice versa."));
+    }
+    Ok((ns, prefix, local))
+}
+
+fn check_attr_name(it: &mut Interp, n: &str) -> Res<()> {
+    if valid_attr_name(n) { Ok(()) } else { Err(it.error_ctl("InvalidCharacterError", "The attribute name provided is not a valid name.")) }
+}
+
 fn check_insert(it: &mut Interp, parent: NodeId, child: NodeId) -> Res<()> {
+    check_insert_set(it, parent, &[child], None)
+}
+
+/// DOM "ensure pre-insertion validity" for inserting `nodes` (in order) into `parent`,
+/// optionally in place of `replacing`. Doctypes are not nodes here, so their rules drop out.
+fn check_insert_set(it: &mut Interp, parent: NodeId, nodes: &[NodeId], replacing: Option<NodeId>) -> Res<()> {
     let d = it.dom()?;
-    if matches!(d.nodes[parent].kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
+    if !matches!(d.nodes[parent].kind, NodeKind::Document | NodeKind::Fragment | NodeKind::Element { .. }) {
         return Err(it.error_ctl("HierarchyRequestError", "This node type does not support this method."));
     }
-    if contains(d, child, parent) {
-        return Err(it.error_ctl("HierarchyRequestError", "The new child element contains the parent."));
+    let mut elements = 0usize;
+    let mut text = false;
+    for &n in nodes {
+        if contains(d, n, parent) {
+            return Err(it.error_ctl("HierarchyRequestError", "The new child element contains the parent."));
+        }
+        match &d.nodes[n].kind {
+            NodeKind::Document => return Err(it.error_ctl("HierarchyRequestError", "Nodes of type 'Document' may not be inserted inside nodes of this type.")),
+            NodeKind::Element { .. } => elements += 1,
+            NodeKind::Text(_) => text = true,
+            NodeKind::Fragment => {
+                for &k in &d.nodes[n].children {
+                    match d.nodes[k].kind {
+                        NodeKind::Element { .. } => elements += 1,
+                        NodeKind::Text(_) => text = true,
+                        _ => {}
+                    }
+                }
+            }
+            NodeKind::Comment(_) => {}
+        }
+    }
+    if matches!(d.nodes[parent].kind, NodeKind::Document) {
+        if text {
+            return Err(it.error_ctl("HierarchyRequestError", "Nodes of type 'Text' may not be inserted inside nodes of type 'Document'."));
+        }
+        if elements > 1 {
+            return Err(it.error_ctl("HierarchyRequestError", "Only one element on document allowed."));
+        }
+        if elements == 1 {
+            let has = d.nodes[parent].children.iter().any(|&c| Some(c) != replacing && matches!(d.nodes[c].kind, NodeKind::Element { .. }));
+            if has {
+                return Err(it.error_ctl("HierarchyRequestError", "Only one element on document allowed."));
+            }
+        }
     }
     Ok(())
 }
@@ -535,7 +633,9 @@ fn setup_parent_child_mixins(it: &mut Interp, parents: &[&Obj], children: &[&Obj
         });
         it.def_method(p, "append", 1, |it, c| {
             let id = it.this_node(c)?;
-            for n in nodes_from_args(it, c.args)? {
+            let nodes = nodes_from_args(it, c.args)?;
+            check_insert_set(it, id, &nodes, None)?;
+            for n in nodes {
                 it.dom_insert(id, n, None)?;
             }
             Ok(Value::Undefined)
@@ -543,7 +643,9 @@ fn setup_parent_child_mixins(it: &mut Interp, parents: &[&Obj], children: &[&Obj
         it.def_method(p, "prepend", 1, |it, c| {
             let id = it.this_node(c)?;
             let first = it.dom()?.nodes[id].children.first().copied();
-            for n in nodes_from_args(it, c.args)? {
+            let nodes = nodes_from_args(it, c.args)?;
+            check_insert_set(it, id, &nodes, None)?;
+            for n in nodes {
                 it.dom_insert(id, n, first)?;
             }
             Ok(Value::Undefined)
@@ -552,6 +654,7 @@ fn setup_parent_child_mixins(it: &mut Interp, parents: &[&Obj], children: &[&Obj
             let id = it.this_node(c)?;
             let nodes = nodes_from_args(it, c.args)?;
             let old = it.dom()?.nodes[id].children.clone();
+            check_insert_set(it, id, &nodes, None)?;
             for o in old {
                 it.dom_remove(o)?;
             }
@@ -585,7 +688,9 @@ fn setup_parent_child_mixins(it: &mut Interp, parents: &[&Obj], children: &[&Obj
         it.def_method(p, "before", 1, |it, c| {
             let id = it.this_node(c)?;
             let Some(parent) = it.dom()?.nodes[id].parent else { return Ok(Value::Undefined) };
-            for n in nodes_from_args(it, c.args)? {
+            let nodes = nodes_from_args(it, c.args)?;
+            check_insert_set(it, parent, &nodes, None)?;
+            for n in nodes {
                 it.dom_insert(parent, n, Some(id))?;
             }
             Ok(Value::Undefined)
@@ -600,6 +705,7 @@ fn setup_parent_child_mixins(it: &mut Interp, parents: &[&Obj], children: &[&Obj
                 let (l, pos) = siblings(it, next.unwrap());
                 next = l.get(pos + 1).copied();
             }
+            check_insert_set(it, parent, &nodes, None)?;
             for n in nodes {
                 it.dom_insert(parent, n, next)?;
             }
@@ -615,6 +721,7 @@ fn setup_parent_child_mixins(it: &mut Interp, parents: &[&Obj], children: &[&Obj
                 let (l, pos) = siblings(it, next.unwrap());
                 next = l.get(pos + 1).copied();
             }
+            check_insert_set(it, parent, &nodes, Some(id))?;
             it.dom_remove(id)?;
             for n in nodes {
                 it.dom_insert(parent, n, next)?;
@@ -684,6 +791,7 @@ fn setup_element(it: &mut Interp, p: &Obj) {
     it.def_method(p, "setAttribute", 2, |it, c| {
         let id = this_el(it, c)?;
         let n = it.arg_str(c, 0)?;
+        check_attr_name(it, &n)?;
         let v = it.arg_str(c, 1)?;
         let old = it.attr(id, &n.to_ascii_lowercase());
         it.dom_set_attr(id, &n, &v)?;
@@ -693,6 +801,7 @@ fn setup_element(it: &mut Interp, p: &Obj) {
     it.def_method(p, "setAttributeNS", 3, |it, c| {
         let id = this_el(it, c)?;
         let n = it.arg_str(c, 1)?;
+        validate_and_extract(it, &c.arg(0), &n, false)?;
         let v = it.arg_str(c, 2)?;
         it.dom_set_attr(id, &n, &v)?;
         Ok(Value::Undefined)
@@ -731,6 +840,7 @@ fn setup_element(it: &mut Interp, p: &Obj) {
     it.def_method(p, "toggleAttribute", 1, |it, c| {
         let id = this_el(it, c)?;
         let n = it.arg_str(c, 0)?;
+        check_attr_name(it, &n)?;
         let has = it.attr(id, &n.to_ascii_lowercase()).is_some();
         let want = if c.args.len() > 1 { c.arg(1).truthy() } else { !has };
         if want && !has {
@@ -1081,7 +1191,7 @@ fn insert_adjacent(it: &mut Interp, id: NodeId, pos: &str, node: NodeId) -> Res<
                 it.dom_insert(p, node, l.get(i + 1).copied())?;
             }
         }
-        _ => return Err(it.error_ctl("SyntaxError", &format!("The value provided ('{pos}') is not one of 'beforebegin', 'afterbegin', 'beforeend', or 'afterend'."))),
+        _ => return Err(it.error_ctl("DOM:SyntaxError", &format!("The value provided ('{pos}') is not one of 'beforebegin', 'afterbegin', 'beforeend', or 'afterend'."))),
     }
     Ok(())
 }
@@ -1296,14 +1406,14 @@ fn setup_document(it: &mut Interp, p: &Obj, fragment: &Obj) {
     );
     it.def_method(p, "createElement", 1, |it, c| {
         let t = it.arg_str(c, 0)?;
-        if t.is_empty() || t.contains(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '/' | '"' | '\'' | '=')) {
+        if !valid_element_name(&t) {
             return Err(it.error_ctl("InvalidCharacterError", "The tag name provided is not a valid name."));
         }
         create_element(it, &t)
     });
     it.def_method(p, "createElementNS", 2, |it, c| {
         let t = it.arg_str(c, 1)?;
-        let t = t.rsplit(':').next().unwrap_or(&t).to_string();
+        let (_, _, t) = validate_and_extract(it, &c.arg(0), &t, true)?;
         let doc = it.dom()?;
         let id = doc.push(NodeKind::Element { tag: t, attributes: Vec::new() }, None);
         Ok(it.wrap(id))
@@ -1333,10 +1443,12 @@ fn setup_document(it: &mut Interp, p: &Obj, fragment: &Obj) {
         };
         let ev = it.make_event("", class, false, false, &[]);
         it.define_data(&ev, Key::str("isTrusted"), Value::Bool(false), ALL);
+        it.define_data(&ev, Key::str("__uninit"), Value::Bool(true), HIDDEN);
         for n in ["initCustomEvent", "initMouseEvent", "initKeyboardEvent", "initUIEvent"] {
             it.def_method(&ev, n, 3, |it, c| {
                 if let Value::Obj(o) = &c.this {
                     let t = it.arg_str(c, 0)?;
+                    it.define_data(o, Key::str("__uninit"), Value::Bool(false), HIDDEN);
                     it.define_data(o, Key::str("type"), Value::Str(t), ALL);
                     it.define_data(o, Key::str("bubbles"), Value::Bool(c.arg(1).truthy()), ALL);
                     it.define_data(o, Key::str("cancelable"), Value::Bool(c.arg(2).truthy()), ALL);

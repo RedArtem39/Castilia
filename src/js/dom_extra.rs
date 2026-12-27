@@ -470,6 +470,15 @@ fn token_list(it: &mut Interp, id: NodeId, attr: &str) -> Value {
     let o = it.alloc(Object::new(Some(proto), Class::Plain));
     it.define_data(&o, Key::str("__id"), Value::Num(id as f64), 0);
     it.define_data(&o, Key::str("__attr"), Value::str(attr), 0);
+    let mut seen: Vec<String> = Vec::new();
+    for t in it.attr(id, attr).unwrap_or_default().split(|ch: char| matches!(ch, '\t' | '\n' | '\x0c' | '\r' | ' ')) {
+        if !t.is_empty() && !seen.iter().any(|x| x == t) {
+            seen.push(t.to_string());
+        }
+    }
+    for (i, t) in seen.iter().enumerate() {
+        it.define_data(&o, Key::S(Rc::from(alloc::format!("{i}").as_str())), Value::str(t), ENUMERABLE | CONFIGURABLE);
+    }
     Value::Obj(o)
 }
 
@@ -480,13 +489,18 @@ fn tl_parts(it: &mut Interp, c: &Call) -> Res<(NodeId, String, Vec<String>)> {
     };
     let attr = it.get_str(&c.this, "__attr")?;
     let attr = it.to_string_lossy(&attr);
-    let toks: Vec<String> = it.attr(id, &attr).unwrap_or_default().split_whitespace().map(|s| s.to_string()).collect();
+    let mut toks: Vec<String> = Vec::new();
+    for t in it.attr(id, &attr).unwrap_or_default().split(|ch: char| matches!(ch, '\t' | '\n' | '\x0c' | '\r' | ' ')) {
+        if !t.is_empty() && !toks.iter().any(|x| x == t) {
+            toks.push(t.to_string());
+        }
+    }
     Ok((id, attr, toks))
 }
 
-fn tl_write(it: &mut Interp, id: NodeId, attr: &str, toks: &[String], old_empty: bool) -> Res<()> {
+fn tl_write(it: &mut Interp, id: NodeId, attr: &str, toks: &[String], _old_empty: bool) -> Res<()> {
     let s = toks.join(" ");
-    if toks.is_empty() && old_empty {
+    if toks.is_empty() && it.attr(id, attr).is_none() {
         return Ok(());
     }
     it.dom_set_attr(id, attr, &s)
@@ -494,9 +508,9 @@ fn tl_write(it: &mut Interp, id: NodeId, attr: &str, toks: &[String], old_empty:
 
 fn check_token(it: &mut Interp, t: &str) -> Res<()> {
     if t.is_empty() {
-        return Err(it.error_ctl("SyntaxError", "The token provided must not be empty."));
+        return Err(it.error_ctl("DOM:SyntaxError", "The token provided must not be empty."));
     }
-    if t.contains(char::is_whitespace) {
+    if t.contains(|ch: char| matches!(ch, '\t' | '\n' | '\x0c' | '\r' | ' ')) {
         return Err(it.error_ctl("InvalidCharacterError", "The token provided contains HTML space characters, which are not valid in tokens."));
     }
     Ok(())
@@ -522,9 +536,8 @@ fn setup_class_list(it: &mut Interp, el: &Obj) {
                 changed = true;
             }
         }
-        if changed || (old_empty && false) {
-            tl_write(it, id, &attr, &toks, old_empty)?;
-        }
+        let _ = changed;
+        tl_write(it, id, &attr, &toks, old_empty)?;
         Ok(Value::Undefined)
     });
     it.def_method(&proto, "remove", 1, |it, c| {
@@ -535,9 +548,8 @@ fn setup_class_list(it: &mut Interp, el: &Obj) {
             check_token(it, &t)?;
             toks.retain(|x| **x != *t);
         }
-        if toks.len() != before || it.attr(id, &attr).is_some_and(|s| s.trim().is_empty() && !s.is_empty()) {
-            tl_write(it, id, &attr, &toks, false)?;
-        }
+        let _ = before;
+        tl_write(it, id, &attr, &toks, false)?;
         Ok(Value::Undefined)
     });
     it.def_method(&proto, "toggle", 1, |it, c| {
@@ -559,6 +571,11 @@ fn setup_class_list(it: &mut Interp, el: &Obj) {
         let (id, attr, mut toks) = tl_parts(it, c)?;
         let old = it.arg_str(c, 0)?;
         let new = it.arg_str(c, 1)?;
+        if old.is_empty() || new.is_empty() {
+            return Err(it.error_ctl("DOM:SyntaxError", "The token provided must not be empty."));
+        }
+        check_token(it, &old)?;
+        check_token(it, &new)?;
         match toks.iter().position(|x| **x == *old) {
             Some(i) => {
                 if toks.iter().any(|x| **x == *new) {
@@ -577,7 +594,13 @@ fn setup_class_list(it: &mut Interp, el: &Obj) {
         let i = to_integer(it.arg_num(c, 0)?);
         Ok(if i >= 0.0 { toks.get(i as usize).map_or(Value::Null, |s| Value::str(s)) } else { Value::Null })
     });
-    it.def_method(&proto, "supports", 1, |_, _| Ok(Value::Bool(true)));
+    it.def_method(&proto, "supports", 1, |it, c| {
+        let (_, attr, _) = tl_parts(it, c)?;
+        if attr == "class" {
+            return it.type_error("DOMTokenList has no supported tokens.");
+        }
+        Ok(Value::Bool(true))
+    });
     it.def_method(&proto, "toString", 0, |it, c| {
         let (id, attr, _) = tl_parts(it, c)?;
         Ok(Value::string(it.attr(id, &attr).unwrap_or_default()))
@@ -1965,7 +1988,7 @@ fn setup_custom_elements(it: &mut Interp) {
         let name = it.arg_str(c, 0)?.to_ascii_lowercase();
         let Value::Obj(ctor) = c.arg(1) else { return it.type_error("The constructor is not a constructor") };
         if !name.contains('-') {
-            return Err(it.error_ctl("SyntaxError", &format!("'{name}' is not a valid custom element name")));
+            return Err(it.error_ctl("DOM:SyntaxError", &format!("'{name}' is not a valid custom element name")));
         }
         if it.custom_elements.iter().any(|(n, _)| *n == name) {
             return Err(it.error_ctl("NotSupportedError", &format!("the name \"{name}\" has already been used with this registry")));
