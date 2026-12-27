@@ -297,6 +297,8 @@ impl<'a> Ctx<'a> {
                 italic: s.font_italic,
                 family: s.font_family,
                     family_names: s.font_names.clone(),
+                    features: crate::layout::font_features(s),
+                    stretch: s.font_stretch,
                 decoration: 0,
                 width: w,
                 letter_spacing: 0.0,
@@ -390,6 +392,8 @@ impl<'a> Ctx<'a> {
                                 italic: false,
                                 family: s.font_family,
                     family_names: s.font_names.clone(),
+                    features: crate::layout::font_features(s),
+                    stretch: s.font_stretch,
                                 decoration: 0,
                                 width: cw * 0.6,
                                 letter_spacing: 0.0, blur: 0.0, });
@@ -543,6 +547,8 @@ impl<'a> Ctx<'a> {
             italic: s.font_italic,
             family: s.font_family,
                     family_names: s.font_names.clone(),
+                    features: crate::layout::font_features(s),
+                    stretch: s.font_stretch,
             decoration: 0,
             width: mw,
             letter_spacing: 0.0, blur: 0.0, });

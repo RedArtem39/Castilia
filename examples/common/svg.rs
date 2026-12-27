@@ -58,8 +58,8 @@ pub fn to_svg(list: &DisplayList, fonts: &dyn FontMetrics, resources: &[Resource
                 );
             }
             Command::Border { rect, widths, colors, styles, radius } => border(&mut out, &snap(rect), &widths.map(|w| if w > 0.0 { w.round().max(1.0) } else { 0.0 }), colors, styles, *radius),
-            Command::Text { x, y, text, size, color, link, weight, italic, family, family_names, decoration, width, letter_spacing, blur } => {
-                let font = Font { size: *size, weight: *weight, italic: *italic, family: *family, names: family_names.clone() };
+            Command::Text { x, y, text, size, color, link, weight, italic, family, family_names, features, stretch, decoration, width, letter_spacing, blur } => {
+                let font = Font { size: *size, weight: *weight, italic: *italic, family: *family, names: family_names.clone(), features: features.clone(), stretch: *stretch };
                 let asc = fonts.ascent(&font);
                 let generic = match family {
                     FontFamily::Serif => "Liberation Serif, Times New Roman, serif",

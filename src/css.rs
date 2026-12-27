@@ -428,6 +428,19 @@ pub struct Style {
     /// The `font-family` list as written (lowercase, unquoted, comma separated), for hosts that
     /// can resolve named and web fonts. `None`: the initial value.
     pub font_names: Option<Rc<str>>,
+    /// OpenType features switched by `font-variant-*` / `font-kerning` (bits of `FONT_FEATURES`):
+    /// (forced on, forced off). Inherited.
+    pub font_variant: (u32, u32),
+    /// `font-feature-settings` as `tag=value` pairs, comma separated. Inherited.
+    pub font_feature_settings: Option<Rc<str>>,
+    /// `font-stretch` / `font-width` in percent (100 = normal). Inherited.
+    pub font_stretch: u16,
+    /// `font-synthesis` switched off: bit 0 weight, bit 1 style, bit 2 small-caps. Inherited.
+    pub font_synthesis_off: u8,
+    /// `font-variant-alternates` functions as written (`stylistic(foo) swash(bar)`). Inherited.
+    pub font_alternates: Option<Rc<str>>,
+    /// The functions resolved through `@font-feature-values` as `tag=value` pairs.
+    pub font_alternates_features: Option<Rc<str>>,
     /// `text-wrap: balance` (inherited).
     pub text_balance: bool,
     /// Color of `::placeholder` text (with its opacity folded into alpha), if styled.
@@ -544,6 +557,12 @@ impl Style {
             caption_bottom: false,
             content: None,
             font_names: None,
+            font_variant: (0, 0),
+            font_feature_settings: None,
+            font_stretch: 100,
+            font_synthesis_off: 0,
+            font_alternates: None,
+            font_alternates_features: None,
             text_balance: false,
             placeholder_color: None,
             translate: (Dim::ZERO, Dim::ZERO),
@@ -568,6 +587,12 @@ impl Style {
         s.font_italic = parent.font_italic;
         s.font_family = parent.font_family;
         s.font_names = parent.font_names.clone();
+        s.font_variant = parent.font_variant;
+        s.font_feature_settings = parent.font_feature_settings.clone();
+        s.font_stretch = parent.font_stretch;
+        s.font_synthesis_off = parent.font_synthesis_off;
+        s.font_alternates = parent.font_alternates.clone();
+        s.font_alternates_features = parent.font_alternates_features.clone();
         s.line_height_number = parent.line_height_number;
         s.line_height_px = parent.line_height_px;
         s.text_align = parent.text_align;
@@ -705,6 +730,8 @@ pub struct FontFace {
     /// Weight range (a single weight is `(w, w)`).
     pub weight: (u16, u16),
     pub italic: bool,
+    /// `font-stretch` range in percent (a single value is `(s, s)`).
+    pub stretch: (u16, u16),
     /// `unicode-range` as inclusive code point ranges; empty means every character.
     pub unicode_range: Vec<(u32, u32)>,
 }
@@ -722,6 +749,8 @@ pub struct StyleSheet {
     pub rules: Vec<Rule>,
     /// `@font-face` declarations, in document order.
     pub font_faces: Vec<FontFace>,
+    /// `@font-feature-values`: (family, block kind such as `stylistic`, name, values).
+    pub font_feature_values: Vec<(String, String, String, Vec<u32>)>,
     /// The sheet contains `@container` rules (layout must run twice to learn container sizes).
     pub has_container: bool,
     /// `@import` targets: (url, media query).
@@ -931,6 +960,26 @@ fn parse_rules(source: &str, sheet: &mut StyleSheet, origin: u8, layer: u16, med
                 "font-face" => {
                     if let Some(face) = parse_font_face(body) {
                         sheet.font_faces.push(face);
+                    }
+                }
+                "font-feature-values" => {
+                    let families: Vec<String> = split_commas(params).iter().map(|f| f.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_ascii_lowercase()).filter(|f| !f.is_empty()).collect();
+                    let mut rest = body;
+                    while let Some(at) = rest.find('@') {
+                        let after = &rest[at + 1..];
+                        let Some(open) = after.find('{') else { break };
+                        let kind = after[..open].trim().to_ascii_lowercase();
+                        let Some(close) = after[open..].find('}') else { break };
+                        for d in parse_declarations(&after[open + 1..open + close]) {
+                            let vals: Vec<u32> = d.value.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                            if vals.is_empty() || vals.len() != d.value.split_whitespace().count() {
+                                continue;
+                            }
+                            for f in &families {
+                                sheet.font_feature_values.push((f.clone(), kind.clone(), d.name.clone(), vals.clone()));
+                            }
+                        }
+                        rest = &after[open + close + 1..];
                     }
                 }
                 _ => sheet.audit.at_rules += 1,
@@ -1145,6 +1194,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
     let mut sources = Vec::new();
     let mut weight = (400, 400);
     let mut italic = false;
+    let mut stretch = (100, 100);
     let mut unicode_range = Vec::new();
     for d in parse_declarations(body) {
         let v = d.value.trim();
@@ -1179,6 +1229,14 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
                 };
             }
             "font-style" => italic = v.starts_with("italic") || v.starts_with("oblique"),
+            "font-stretch" | "font-width" => {
+                let vals: Vec<u16> = v.split_whitespace().filter_map(|t| parse_font_stretch(&t.to_ascii_lowercase())).collect();
+                stretch = match vals.as_slice() {
+                    [a] => (*a, *a),
+                    [a, b, ..] => (*a.min(b), *a.max(b)),
+                    _ => stretch,
+                };
+            }
             "unicode-range" => {
                 for r in split_commas(v) {
                     let r = r.trim().trim_start_matches(['U', 'u']).trim_start_matches('+');
@@ -1199,10 +1257,32 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
     if sources.is_empty() {
         return None;
     }
-    Some(FontFace { family, sources, weight, italic, unicode_range })
+    Some(FontFace { family, sources, weight, italic, stretch, unicode_range })
 }
 
 // ---- @supports -----------------------------------------------------------
+
+/// `font-stretch` keyword or percentage.
+pub fn parse_font_stretch(v: &str) -> Option<u16> {
+    Some(match v.trim() {
+        "ultra-condensed" => 50,
+        "extra-condensed" => 62,
+        "condensed" => 75,
+        "semi-condensed" => 87,
+        "normal" => 100,
+        "semi-expanded" => 112,
+        "expanded" => 125,
+        "extra-expanded" => 150,
+        "ultra-expanded" => 200,
+        p => {
+            let n: f32 = p.strip_suffix('%')?.trim().parse().ok()?;
+            if n < 0.0 {
+                return None;
+            }
+            (n + 0.5) as u16
+        }
+    })
+}
 
 fn supported_property(name: &str) -> bool {
     matches!(
@@ -1212,6 +1292,9 @@ fn supported_property(name: &str) -> bool {
             | "min-width" | "min-height" | "max-width" | "max-height" | "box-sizing" | "margin" | "padding"
             | "border" | "border-radius" | "color" | "background" | "background-color" | "background-image"
             | "font" | "font-size" | "font-weight" | "font-style" | "font-family" | "line-height" | "text-align"
+            | "font-variant" | "font-variant-ligatures" | "font-variant-caps" | "font-variant-numeric" | "font-variant-east-asian"
+            | "font-variant-position" | "font-variant-alternates" | "font-kerning" | "font-feature-settings" | "font-stretch" | "font-width"
+            | "font-synthesis" | "font-synthesis-weight" | "font-synthesis-style" | "font-synthesis-small-caps" | "font-synthesis-position"
             | "text-decoration" | "text-transform" | "text-indent" | "letter-spacing" | "word-spacing"
             | "white-space" | "vertical-align" | "list-style" | "flex" | "flex-direction" | "flex-wrap"
             | "flex-grow" | "flex-shrink" | "flex-basis" | "flex-flow" | "justify-content" | "align-items"
@@ -1530,6 +1613,7 @@ struct RuleIndex {
 pub struct ActiveRules<'a> {
     rules: Vec<&'a Rule>,
     index: RuleIndex,
+    feature_values: Vec<&'a (String, String, String, Vec<u32>)>,
 }
 
 impl<'a> ActiveRules<'a> {
@@ -1559,7 +1643,8 @@ impl<'a> ActiveRules<'a> {
                 index.universal.push(i);
             }
         }
-        Self { rules, index }
+        let feature_values = sheets.iter().flat_map(|s| s.font_feature_values.iter()).collect();
+        Self { rules, index, feature_values }
     }
 
     fn candidates(&self, doc: &Document, node: NodeId) -> Vec<u32> {
@@ -1818,6 +1903,7 @@ fn compute_element(
     }
     main.sort_by_key(|e| e.0);
     let mut style = build_style(parent, &main, vp, root_font, node.tag(), false);
+    style.font_alternates_features = style.font_alternates.as_deref().and_then(|a| resolve_alternates(a, style.font_names.as_deref(), &active.feature_values));
     if !placeholder.is_empty() && matches!(node.tag(), Some("input" | "textarea")) {
         placeholder.sort_by_key(|e| e.0);
         let ps = build_style(Some(&style), &placeholder, vp, root_font, None, true);
@@ -2405,6 +2491,14 @@ fn copy_property(dst: &mut Style, src: &Style, name: &str) {
         "font-weight" => cp!(font_weight),
         "font-style" => cp!(font_italic),
         "font-family" => cp!(font_family),
+        "font-variant" | "font-variant-ligatures" | "font-variant-caps" | "font-variant-numeric" | "font-variant-east-asian" | "font-variant-position" | "font-kerning" => cp!(font_variant),
+        "font-variant-alternates" => {
+            cp!(font_variant);
+            cp!(font_alternates)
+        }
+        "font-feature-settings" => cp!(font_feature_settings),
+        "font-stretch" | "font-width" => cp!(font_stretch),
+        "font-synthesis" | "font-synthesis-weight" | "font-synthesis-style" | "font-synthesis-small-caps" | "font-synthesis-position" => cp!(font_synthesis_off),
         "line-height" => {
             cp!(line_height_number);
             cp!(line_height_px)
@@ -2448,8 +2542,163 @@ pub const CURSORS: &[&str] = &["auto", "default", "pointer", "text", "wait", "mo
 const INHERITED: &[&str] = &[
     "color", "font-size", "font-weight", "font-style", "font-family", "line-height", "text-align", "text-indent",
     "text-transform", "letter-spacing", "word-spacing", "white-space", "visibility", "list-style-type",
-    "border-collapse", "pointer-events", "cursor",
+    "border-collapse", "pointer-events", "cursor", "font-variant", "font-variant-ligatures", "font-variant-caps",
+    "font-variant-numeric", "font-variant-east-asian", "font-variant-position", "font-variant-alternates", "font-kerning",
+    "font-feature-settings", "font-stretch", "font-width", "font-synthesis", "font-synthesis-weight", "font-synthesis-style",
+    "font-synthesis-small-caps", "font-synthesis-position",
 ];
+
+/// OpenType feature tags behind `Style::font_variant` bits.
+pub const FONT_FEATURES: [&str; 32] = [
+    "liga", "clig", "dlig", "hlig", "calt", "smcp", "c2sc", "pcap", "c2pc", "unic", "titl", "lnum", "onum", "pnum", "tnum", "frac",
+    "afrc", "ordn", "zero", "jp78", "jp83", "jp90", "jp04", "smpl", "trad", "fwid", "pwid", "ruby", "subs", "sups", "hist", "kern",
+];
+const FV_LIG: u32 = 0b1_1111;
+const FV_CAPS: u32 = 0b11_1111 << 5;
+const FV_NUM: u32 = 0xff << 11;
+const FV_EA: u32 = 0x1ff << 19;
+const FV_POS: u32 = 0b11 << 28;
+const FV_ALT: u32 = 1 << 30;
+const FV_KERN: u32 = 1 << 31;
+
+fn fbit(tag: &str) -> u32 {
+    FONT_FEATURES.iter().position(|t| *t == tag).map_or(0, |i| 1 << i)
+}
+
+/// Applies one `font-variant-*` value (or the `font-variant` shorthand when `group` is all bits).
+/// Returns false when the value is invalid.
+fn apply_font_variant(style: &mut Style, group: u32, v: &str) -> bool {
+    let (mut on, mut off) = (0u32, 0u32);
+    for t in v.split_whitespace() {
+        match t {
+            "normal" => {}
+            "none" if group & FV_LIG != 0 => off |= FV_LIG,
+            "common-ligatures" => on |= fbit("liga") | fbit("clig"),
+            "no-common-ligatures" => off |= fbit("liga") | fbit("clig"),
+            "discretionary-ligatures" => on |= fbit("dlig"),
+            "no-discretionary-ligatures" => off |= fbit("dlig"),
+            "historical-ligatures" => on |= fbit("hlig"),
+            "no-historical-ligatures" => off |= fbit("hlig"),
+            "contextual" => on |= fbit("calt"),
+            "no-contextual" => off |= fbit("calt"),
+            "small-caps" => on |= fbit("smcp"),
+            "all-small-caps" => on |= fbit("smcp") | fbit("c2sc"),
+            "petite-caps" => on |= fbit("pcap"),
+            "all-petite-caps" => on |= fbit("pcap") | fbit("c2pc"),
+            "unicase" => on |= fbit("unic"),
+            "titling-caps" => on |= fbit("titl"),
+            "lining-nums" => on |= fbit("lnum"),
+            "oldstyle-nums" => on |= fbit("onum"),
+            "proportional-nums" => on |= fbit("pnum"),
+            "tabular-nums" => on |= fbit("tnum"),
+            "diagonal-fractions" => on |= fbit("frac"),
+            "stacked-fractions" => on |= fbit("afrc"),
+            "ordinal" => on |= fbit("ordn"),
+            "slashed-zero" => on |= fbit("zero"),
+            "jis78" => on |= fbit("jp78"),
+            "jis83" => on |= fbit("jp83"),
+            "jis90" => on |= fbit("jp90"),
+            "jis04" => on |= fbit("jp04"),
+            "simplified" => on |= fbit("smpl"),
+            "traditional" => on |= fbit("trad"),
+            "full-width" => on |= fbit("fwid"),
+            "proportional-width" => on |= fbit("pwid"),
+            "ruby" => on |= fbit("ruby"),
+            "sub" => on |= fbit("subs"),
+            "super" => on |= fbit("sups"),
+            "historical-forms" => on |= fbit("hist"),
+            "auto" if group == FV_KERN => {}
+            _ => return false,
+        }
+    }
+    if (on | off) & !group != 0 {
+        return false;
+    }
+    style.font_variant.0 = (style.font_variant.0 & !group) | on;
+    style.font_variant.1 = (style.font_variant.1 & !group) | off;
+    true
+}
+
+/// `font-variant-alternates` functions → OpenType features via `@font-feature-values` of the
+/// element's first family that defines the name.
+fn resolve_alternates(v: &str, families: Option<&str>, values: &[&(String, String, String, Vec<u32>)]) -> Option<Rc<str>> {
+    let fams: Vec<&str> = families.map(|f| f.split(',').map(|x| x.trim()).collect()).unwrap_or_default();
+    let lookup = |kind: &str, name: &str| -> Option<&Vec<u32>> {
+        fams.iter().find_map(|f| values.iter().find(|(vf, vk, vn, _)| vf == f && vk == kind && vn.eq_ignore_ascii_case(name)).map(|e| &e.3))
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = v;
+    while let Some(open) = rest.find('(') {
+        let func = rest[..open].trim().rsplit(' ').next().unwrap_or("").to_string();
+        let Some(close) = rest[open..].find(')') else { break };
+        let args: Vec<&str> = rest[open + 1..open + close].split(',').map(|a| a.trim()).filter(|a| !a.is_empty()).collect();
+        rest = &rest[open + close + 1..];
+        match func.as_str() {
+            "stylistic" | "swash" | "ornaments" | "annotation" => {
+                let Some(a) = args.first() else { continue };
+                let Some(vals) = lookup(&func, a) else { continue };
+                let tags: &[&str] = match func.as_str() {
+                    "stylistic" => &["salt"],
+                    "swash" => &["swsh", "cswh"],
+                    "ornaments" => &["ornm"],
+                    _ => &["nalt"],
+                };
+                for t in tags {
+                    out.push(alloc::format!("{t}={}", vals[0]));
+                }
+            }
+            "styleset" => {
+                for a in &args {
+                    if let Some(vals) = lookup("styleset", a) {
+                        for n in vals {
+                            if (1..=20).contains(n) {
+                                out.push(alloc::format!("ss{n:02}=1"));
+                            }
+                        }
+                    }
+                }
+            }
+            "character-variant" => {
+                for a in &args {
+                    if let Some(vals) = lookup("character-variant", a) {
+                        if (1..=99).contains(&vals[0]) {
+                            out.push(alloc::format!("cv{:02}={}", vals[0], vals.get(1).copied().unwrap_or(1)));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() { None } else { Some(Rc::from(out.join(",").as_str())) }
+}
+
+/// `font-feature-settings: "liga" 0, "smcp"` → `liga=0,smcp=1`.
+fn parse_feature_settings(v: &str) -> Option<Option<Rc<str>>> {
+    if v.trim() == "normal" {
+        return Some(None);
+    }
+    let mut out = Vec::new();
+    for part in v.split(',') {
+        let part = part.trim();
+        let q = part.chars().next()?;
+        if q != '"' && q != '\'' {
+            return None;
+        }
+        let end = part[1..].find(q)? + 1;
+        let tag = &part[1..end];
+        if tag.len() != 4 || !tag.chars().all(|c| (' '..='~').contains(&c)) {
+            return None;
+        }
+        let val = match part[end + 1..].trim() {
+            "" | "on" => 1,
+            "off" => 0,
+            n => n.parse::<u32>().ok()?,
+        };
+        out.push(alloc::format!("{tag}={val}"));
+    }
+    Some(Some(Rc::from(out.join(",").as_str())))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn apply(style: &mut Style, name: &str, value: &str, parent: Option<&Style>, init: &Style, parent_font: f32, root_font: f32, vp: Viewport) {
@@ -3011,11 +3260,16 @@ fn apply(style: &mut Style, name: &str, value: &str, parent: Option<&Style>, ini
             let mut weight = 400;
             let mut italic = false;
             let mut i = 0;
+            let mut caps = false;
+            let mut stretch = 100;
             while i < toks.len() {
                 let t = toks[i].to_ascii_lowercase();
                 match t.as_str() {
-                    "normal" | "small-caps" | "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed"
-                    | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" => {}
+                    "normal" => {}
+                    "small-caps" => caps = true,
+                    "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed" | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded" => {
+                        stretch = parse_font_stretch(&t).unwrap_or(100)
+                    }
                     "italic" | "oblique" => italic = true,
                     "bold" | "bolder" | "lighter" => weight = parse_font_weight(&t, 400).unwrap_or(400),
                     n if n.parse::<u16>().is_ok() && toks[i].len() == 3 => weight = n.parse().unwrap_or(400),
@@ -3040,6 +3294,10 @@ fn apply(style: &mut Style, name: &str, value: &str, parent: Option<&Style>, ini
             style.font_size_keyword = font_size_keyword(&size_part.to_ascii_lowercase(), parent_font).is_some();
             style.font_weight = weight;
             style.font_italic = italic;
+            // the shorthand resets every font-variant-* longhand, font-kerning and font-feature-settings
+            style.font_variant = (if caps { fbit("smcp") } else { 0 }, 0);
+            style.font_feature_settings = None;
+            style.font_stretch = stretch;
             let mut lh = lh_part.map(|s| s.to_string());
             let mut family_start = i + 1;
             if lh.is_none() && toks.get(i + 1).is_some_and(|t| t.starts_with('/')) {
@@ -3085,6 +3343,73 @@ fn apply(style: &mut Style, name: &str, value: &str, parent: Option<&Style>, ini
             }
         }
         "font-style" => style.font_italic = lv.starts_with("italic") || lv.starts_with("oblique"),
+        "font-variant" => {
+            if lv == "none" {
+                style.font_variant = (0, FV_LIG);
+            } else {
+                let _ = apply_font_variant(style, !FV_KERN, lv);
+            }
+        }
+        "font-variant-ligatures" => {
+            let _ = apply_font_variant(style, FV_LIG, lv);
+        }
+        "font-variant-caps" => {
+            let _ = apply_font_variant(style, FV_CAPS, lv);
+        }
+        "font-variant-numeric" => {
+            let _ = apply_font_variant(style, FV_NUM, lv);
+        }
+        "font-variant-east-asian" => {
+            let _ = apply_font_variant(style, FV_EA, lv);
+        }
+        "font-variant-position" => {
+            let _ = apply_font_variant(style, FV_POS, lv);
+        }
+        "font-variant-alternates" => {
+            if lv.contains('(') {
+                let hist = lv.split_whitespace().any(|t| t == "historical-forms");
+                style.font_variant.0 = (style.font_variant.0 & !FV_ALT) | if hist { FV_ALT } else { 0 };
+                style.font_variant.1 &= !FV_ALT;
+                style.font_alternates = Some(Rc::from(lv));
+            } else if apply_font_variant(style, FV_ALT, lv) {
+                style.font_alternates = None;
+            }
+        }
+        "font-kerning" => match lv {
+            "none" => style.font_variant = (style.font_variant.0 & !FV_KERN, style.font_variant.1 | FV_KERN),
+            "normal" => style.font_variant = (style.font_variant.0 | FV_KERN, style.font_variant.1 & !FV_KERN),
+            _ => style.font_variant = (style.font_variant.0 & !FV_KERN, style.font_variant.1 & !FV_KERN),
+        },
+        "font-feature-settings" => {
+            if let Some(f) = parse_feature_settings(value) {
+                style.font_feature_settings = f;
+            }
+        }
+        "font-stretch" | "font-width" => {
+            if let Some(p) = parse_font_stretch(lv) {
+                style.font_stretch = p;
+            }
+        }
+        "font-synthesis" => {
+            let toks: Vec<&str> = lv.split_whitespace().collect();
+            if toks == ["none"] {
+                style.font_synthesis_off = 7;
+            } else if toks.iter().all(|t| matches!(*t, "weight" | "style" | "small-caps" | "position")) {
+                style.font_synthesis_off = (!toks.contains(&"weight") as u8) | (!toks.contains(&"style") as u8) << 1 | (!toks.contains(&"small-caps") as u8) << 2;
+            }
+        }
+        "font-synthesis-weight" | "font-synthesis-style" | "font-synthesis-small-caps" => {
+            let bit = match name {
+                "font-synthesis-weight" => 1,
+                "font-synthesis-style" => 2,
+                _ => 4,
+            };
+            match lv {
+                "none" => style.font_synthesis_off |= bit,
+                "auto" => style.font_synthesis_off &= !bit,
+                _ => {}
+            }
+        }
         "font-family" => {
             let family = parse_font_family(value);
             // Blink scales the default size when only the generic `monospace` family is given.
@@ -3669,3 +3994,4 @@ mod tests {
         assert_eq!(s[d].margin[1], Dim::Auto);
     }
 }
+

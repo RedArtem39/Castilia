@@ -72,6 +72,7 @@ impl Entry {
 struct WebFace {
     weight: (u16, u16),
     italic: bool,
+    stretch: (u16, u16),
     entry: Entry,
     range: Vec<(u32, u32)>,
 }
@@ -88,7 +89,7 @@ pub struct SystemFont {
     system_names: HashMap<String, String>,
     named: RefCell<HashMap<(String, u16, bool), Option<Rc<Fnt>>>>,
     web: RefCell<BTreeMap<String, Vec<WebFace>>>,
-    chains: RefCell<HashMap<(Option<Rc<str>>, u8, u16, bool), Rc<[Entry]>>>,
+    chains: RefCell<HashMap<(Option<Rc<str>>, u8, u16, bool, u16), Rc<[Entry]>>>,
     images: RefCell<BTreeMap<String, (f32, f32)>>,
 }
 
@@ -206,10 +207,23 @@ impl SystemFont {
 
     /// CSS font matching within one web family: the faces (all unicode-range subsets) of the best
     /// weight and style.
-    fn web_entries(faces: &[WebFace], weight: u16, italic: bool, out: &mut Vec<Entry>) {
+    fn web_entries(faces: &[WebFace], weight: u16, italic: bool, stretch: u16, out: &mut Vec<Entry>) {
+        // CSS Fonts matching: width first, then style, then weight
+        let sdist = |f: &WebFace| -> i32 {
+            let (lo, hi) = f.stretch;
+            if (lo..=hi).contains(&stretch) {
+                return 0;
+            }
+            let narrower = hi < stretch;
+            let d = if narrower { stretch - hi } else { lo - stretch } as i32;
+            // at or below normal prefer narrower faces, above normal prefer wider ones
+            if (stretch <= 100) == narrower { d } else { d + 10000 }
+        };
+        let best_s = faces.iter().map(|f| sdist(f)).min().unwrap_or(0);
+        let faces: Vec<&WebFace> = faces.iter().filter(|f| sdist(f) == best_s).collect();
         let style_ok: Vec<&WebFace> = {
-            let same: Vec<&WebFace> = faces.iter().filter(|f| f.italic == italic).collect();
-            if same.is_empty() { faces.iter().collect() } else { same }
+            let same: Vec<&WebFace> = faces.iter().copied().filter(|f| f.italic == italic).collect();
+            if same.is_empty() { faces.clone() } else { same }
         };
         let distance = |f: &WebFace| -> i32 {
             let (lo, hi) = f.weight;
@@ -226,7 +240,7 @@ impl SystemFont {
     }
 
     fn chain(&self, font: &Font) -> Rc<[Entry]> {
-        let key = (font.names.clone(), font.family as u8, font.weight, font.italic);
+        let key = (font.names.clone(), font.family as u8, font.weight, font.italic, font.stretch);
         if let Some(c) = self.chains.borrow().get(&key) {
             return c.clone();
         }
@@ -236,7 +250,7 @@ impl SystemFont {
             let web = self.web.borrow();
             for name in names.split(',').take(8) {
                 if let Some(faces) = web.get(name) {
-                    Self::web_entries(faces, font.weight, font.italic, &mut out);
+                    Self::web_entries(faces, font.weight, font.italic, font.stretch, &mut out);
                 } else if let Some(generic) = generic_index(name) {
                     out.push(Entry { font: self.generic(generic, font.weight, font.italic), range: none.clone() });
                 } else if let Some(f) = self.named_font(name, font.weight, font.italic) {
@@ -297,44 +311,191 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-fn width_with(chain: &[Entry], text: &str, font: &Font) -> f32 {
-    let size = font.size;
-    // variable fonts are measured at the instance the browser renders
-    let instances: Vec<Option<Face<'static>>> = chain.iter().map(|e| e.font.variable.then(|| e.font.instance(font.weight, size))).collect();
-    let mut width = 0.0;
-    let mut previous: Option<(GlyphId, usize)> = None;
-    for character in text.chars() {
-        let Some(i) = chain.iter().position(|e| e.covers(character)) else {
-            if !character.is_control() {
-                // No font has it: the browser picks a system fallback (emoji are about 1.2em wide).
-                let cp = character as u32;
-                width += match cp {
-                    0xFE00..=0xFE0F | 0x200B..=0x200D | 0x20E3 | 0x1F3FB..=0x1F3FF => 0.0,
-                    0x2E80..=0x9FFF | 0xAC00..=0xD7A3 | 0xFF00..=0xFF60 | 0x3000..=0x303F => size,
-                    0x2190..=0x2BFF | 0x1F000..=0x1FAFF | 0x2600..=0x27BF => size * 1.248,
-                    _ => size * 0.6,
-                };
+/// One positioned glyph of a run: font index in the chain (`None`: no font has the character),
+/// glyph id and pen position.
+struct Placed {
+    font: Option<usize>,
+    glyph: GlyphId,
+    x: f32,
+}
+
+/// Enabled GSUB features with their values: browser defaults, then the page's changes.
+fn feature_set(font: &Font, letter_spacing: f32) -> Vec<(Tag, u32)> {
+    let mut set: Vec<(Tag, u32)> = Vec::new();
+    let mut put = |tag: &str, v: u32| {
+        let t = Tag::from_bytes_lossy(tag.as_bytes());
+        match set.iter_mut().find(|(x, _)| *x == t) {
+            Some(e) => e.1 = v,
+            None => set.push((t, v)),
+        }
+    };
+    for t in ["rlig", "liga", "clig", "kern"] {
+        put(t, 1);
+    }
+    if letter_spacing != 0.0 {
+        // browsers drop optional ligatures when letters are spaced out
+        for t in ["liga", "clig", "dlig", "hlig", "calt"] {
+            put(t, 0);
+        }
+    }
+    if let Some(f) = &font.features {
+        for kv in f.split(',') {
+            if let Some((k, v)) = kv.split_once('=') {
+                put(k, v.parse().unwrap_or(1));
             }
-            previous = None;
+        }
+    }
+    set
+}
+
+/// Applies the GSUB lookups of the enabled features (single, multiple, alternate and ligature
+/// substitutions; contextual lookups are not run) to one run of glyphs.
+fn substitute(face: &Face, glyphs: &mut Vec<GlyphId>, features: &[(Tag, u32)]) {
+    use ttf_parser::gsub::SubstitutionSubtable;
+    let Some(gsub) = face.tables().gsub else { return };
+    let mut lookups: Vec<(u16, u32)> = Vec::new();
+    for fi in 0..gsub.features.len() {
+        let Some(feat) = gsub.features.get(fi) else { continue };
+        let Some(&(_, v)) = features.iter().find(|(t, _)| *t == feat.tag) else { continue };
+        if v == 0 {
+            continue;
+        }
+        for li in feat.lookup_indices {
+            if !lookups.iter().any(|(l, _)| *l == li) {
+                lookups.push((li, v));
+            }
+        }
+    }
+    lookups.sort();
+    for (li, value) in lookups {
+        let Some(lookup) = gsub.lookups.get(li) else { continue };
+        let mut p = 0;
+        while p < glyphs.len() {
+            let mut advanced = false;
+            for si in 0..lookup.subtables.len() {
+                let Some(sub) = lookup.subtables.get::<SubstitutionSubtable>(si) else { continue };
+                match sub {
+                    SubstitutionSubtable::Single(s) => {
+                        let Some(idx) = s.coverage().get(glyphs[p]) else { continue };
+                        glyphs[p] = match s {
+                            ttf_parser::gsub::SingleSubstitution::Format1 { delta, .. } => GlyphId((glyphs[p].0 as i32 + delta as i32) as u16),
+                            ttf_parser::gsub::SingleSubstitution::Format2 { substitutes, .. } => match substitutes.get(idx) {
+                                Some(g) => g,
+                                None => continue,
+                            },
+                        };
+                    }
+                    SubstitutionSubtable::Alternate(a) => {
+                        let Some(idx) = a.coverage.get(glyphs[p]) else { continue };
+                        let Some(set) = a.alternate_sets.get(idx) else { continue };
+                        let Some(g) = set.alternates.get((value.max(1) - 1) as u16) else { continue };
+                        glyphs[p] = g;
+                    }
+                    SubstitutionSubtable::Multiple(m) => {
+                        let Some(idx) = m.coverage.get(glyphs[p]) else { continue };
+                        let Some(seq) = m.sequences.get(idx) else { continue };
+                        let new: Vec<GlyphId> = seq.substitutes.into_iter().collect();
+                        if new.is_empty() {
+                            continue;
+                        }
+                        let n = new.len();
+                        glyphs.splice(p..p + 1, new);
+                        p += n;
+                        advanced = true;
+                    }
+                    SubstitutionSubtable::Ligature(l) => {
+                        let Some(idx) = l.coverage.get(glyphs[p]) else { continue };
+                        let Some(set) = l.ligature_sets.get(idx) else { continue };
+                        let mut done = false;
+                        for lig in set {
+                            let comps: Vec<GlyphId> = lig.components.into_iter().collect();
+                            if p + 1 + comps.len() <= glyphs.len() && glyphs[p + 1..p + 1 + comps.len()] == comps[..] {
+                                glyphs.splice(p..p + 1 + comps.len(), [lig.glyph]);
+                                done = true;
+                                break;
+                            }
+                        }
+                        if !done {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+                break;
+            }
+            if !advanced {
+                p += 1;
+            }
+        }
+    }
+}
+
+/// Fallback advance for a character no font in the chain has (the browser would use a system
+/// fallback font; emoji are about 1.2em wide).
+fn missing_advance(character: char, size: f32) -> f32 {
+    match character as u32 {
+        0xFE00..=0xFE0F | 0x200B..=0x200D | 0x20E3 | 0x1F3FB..=0x1F3FF => 0.0,
+        0x2E80..=0x9FFF | 0xAC00..=0xD7A3 | 0xFF00..=0xFF60 | 0x3000..=0x303F => size,
+        0x2190..=0x2BFF | 0x1F000..=0x1FAFF | 0x2600..=0x27BF => size * 1.248,
+        _ => size * 0.6,
+    }
+}
+
+/// Lays out `text`: splits it into runs by font, runs GSUB, then advances with `kern` pairs.
+/// Returns the glyphs and the total advance.
+fn place(chain: &[Entry], text: &str, font: &Font, letter_spacing: f32) -> (Vec<Placed>, f32) {
+    let size = font.size;
+    let instances: Vec<Option<Face<'static>>> = chain.iter().map(|e| e.font.variable.then(|| e.font.instance(font.weight, size))).collect();
+    let features = feature_set(font, letter_spacing);
+    let kerning = features.iter().find(|(t, _)| t.to_bytes() == *b"kern").is_none_or(|(_, v)| *v != 0);
+    let plain_set = font.features.is_none() && letter_spacing == 0.0;
+    let mut out = Vec::new();
+    let mut x = 0.0f32;
+    let chars: Vec<char> = text.chars().collect();
+    let mut k = 0;
+    while k < chars.len() {
+        let c = chars[k];
+        let Some(i) = chain.iter().position(|e| e.covers(c)) else {
+            if !c.is_control() {
+                x += missing_advance(c, size) + letter_spacing;
+            }
+            k += 1;
             continue;
         };
+        // the run of characters this font renders
+        let mut end = k + 1;
+        while end < chars.len() && chain.iter().position(|e| e.covers(chars[end])) == Some(i) {
+            end += 1;
+        }
         let f = &chain[i].font;
         let face = instances[i].as_ref().unwrap_or(&f.face);
-        let Some(g) = face.glyph_index(character) else { continue };
-        let scale = size / f.upem;
-        if let Some((left, j)) = previous
-            && j == i
-        {
-            width += kern(face, left, g).unwrap_or(0) as f32 * scale;
+        let mut glyphs: Vec<GlyphId> = chars[k..end].iter().filter_map(|&ch| face.glyph_index(ch)).collect();
+        if !plain_set || face.tables().gsub.is_some() {
+            substitute(face, &mut glyphs, &features);
         }
-        width += face.glyph_hor_advance(g).unwrap_or(0) as f32 * scale;
-        previous = Some((g, i));
+        let scale = size / f.upem;
+        let mut prev: Option<GlyphId> = None;
+        for g in glyphs {
+            if let Some(left) = prev
+                && kerning
+            {
+                x += kern(face, left, g).unwrap_or(0) as f32 * scale;
+            }
+            out.push(Placed { font: Some(i), glyph: g, x });
+            x += face.glyph_hor_advance(g).unwrap_or(0) as f32 * scale + letter_spacing;
+            prev = Some(g);
+        }
+        k = end;
     }
-    width
+    (out, x)
+}
+
+fn width_with(chain: &[Entry], text: &str, font: &Font) -> f32 {
+    place(chain, text, font, 0.0).1
 }
 
 fn plain(size: f32) -> Font {
-    Font { size, weight: 400, italic: false, family: FontFamily::Sans, names: None }
+    Font { size, weight: 400, italic: false, family: FontFamily::Sans, names: None, features: None, stretch: 100 }
 }
 
 impl FontMetrics for SystemFont {
@@ -371,6 +532,7 @@ impl FontMetrics for SystemFont {
         self.web.borrow_mut().entry(face.family.clone()).or_default().push(WebFace {
             weight: face.weight,
             italic: face.italic,
+            stretch: face.stretch,
             entry: Entry { font: Rc::new(font), range },
             range: face.unicode_range.clone(),
         });
@@ -417,47 +579,23 @@ impl ttf_parser::OutlineBuilder for Outline<'_> {
 impl castilia::raster::GlyphSource for SystemFont {
     fn shape(&self, text: &str, font: &Font, letter_spacing: f32) -> Vec<castilia::raster::Glyph> {
         let chain = self.chain(font);
-        let size = font.size;
-        let instances: Vec<Option<Face<'static>>> = chain.iter().map(|e| e.font.variable.then(|| e.font.instance(font.weight, size))).collect();
-        let mut out = Vec::new();
-        let mut x = 0.0f32;
-        let mut previous: Option<(GlyphId, usize)> = None;
-        for character in text.chars() {
-            let Some(i) = chain.iter().position(|e| e.covers(character)) else {
-                if !character.is_control() {
-                    let cp = character as u32;
-                    x += match cp {
-                        0xFE00..=0xFE0F | 0x200B..=0x200D | 0x20E3 | 0x1F3FB..=0x1F3FF => 0.0,
-                        0x2E80..=0x9FFF | 0xAC00..=0xD7A3 | 0xFF00..=0xFF60 | 0x3000..=0x303F => size,
-                        0x2190..=0x2BFF | 0x1F000..=0x1FAFF | 0x2600..=0x27BF => size * 1.248,
-                        _ => size * 0.6,
-                    } + letter_spacing;
-                }
-                previous = None;
-                continue;
-            };
-            let f = &chain[i].font;
-            let face = instances[i].as_ref().unwrap_or(&f.face);
-            let Some(g) = face.glyph_index(character) else { continue };
-            let scale = size / f.upem;
-            if let Some((left, j)) = previous
-                && j == i
-            {
-                x += kern(face, left, g).unwrap_or(0) as f32 * scale;
-            }
-            let bold_face = f.variable || f.face.weight().to_number() >= 600;
-            let italic_face = f.face.is_italic() || f.face.is_oblique();
-            out.push(castilia::raster::Glyph {
-                face: face_id(&self.faces, f, font.weight),
-                id: g.0,
-                x,
-                synthetic_bold: font.weight >= 600 && !bold_face,
-                synthetic_italic: font.italic && !italic_face,
-            });
-            x += face.glyph_hor_advance(g).unwrap_or(0) as f32 * scale + letter_spacing;
-            previous = Some((g, i));
-        }
-        out
+        let (placed, _) = place(&chain, text, font, letter_spacing);
+        placed
+            .into_iter()
+            .filter_map(|p| {
+                let f = &chain[p.font?].font;
+                let bold_face = f.variable || f.face.weight().to_number() >= 600;
+                let italic_face = f.face.is_italic() || f.face.is_oblique();
+                let off = |k: &str| font.features.as_deref().is_some_and(|fs| fs.split(',').any(|e| e == k));
+                Some(castilia::raster::Glyph {
+                    face: face_id(&self.faces, f, font.weight),
+                    id: p.glyph.0,
+                    x: p.x,
+                    synthetic_bold: font.weight >= 600 && !bold_face && !off("_synw=0"),
+                    synthetic_italic: font.italic && !italic_face && !off("_syns=0"),
+                })
+            })
+            .collect()
     }
 
     fn outline(&self, face: u32, glyph: u16, size: f32, path: &mut castilia::raster::path::Path) -> bool {

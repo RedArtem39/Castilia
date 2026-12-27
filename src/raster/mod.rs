@@ -333,8 +333,8 @@ impl<'a> Painter<'a> {
                 let w = widths.map(|w| if w > 0.0 { math::round32(w).max(1.0) } else { 0.0 });
                 self.border(st, &r, &w, colors, styles, *radius);
             }
-            Command::Text { x, y, text, size, color, weight, italic, family, family_names, decoration, width, letter_spacing, blur, .. } => {
-                let font = Font { size: *size, weight: *weight, italic: *italic, family: *family, names: family_names.clone() };
+            Command::Text { x, y, text, size, color, weight, italic, family, family_names, features, stretch, decoration, width, letter_spacing, blur, .. } => {
+                let font = Font { size: *size, weight: *weight, italic: *italic, family: *family, names: family_names.clone(), features: features.clone(), stretch: *stretch };
                 self.text(st, *x, *y, text, &font, *color, *decoration, *width, *letter_spacing, *blur);
             }
             Command::Image { rect, src, opacity, .. } => {

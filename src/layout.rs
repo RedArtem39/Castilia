@@ -47,11 +47,57 @@ pub struct Font {
     pub family: FontFamily,
     /// The CSS `font-family` list (lowercase, comma separated), if the page set one.
     pub names: Option<Rc<str>>,
+    /// OpenType features that differ from the defaults, as `tag=value,...` (font-variant-*,
+    /// font-kerning, font-feature-settings), or `None`.
+    pub features: Option<Rc<str>>,
+    /// `font-stretch` in percent.
+    pub stretch: u16,
+}
+
+/// The OpenType features a style turns on or off, beyond the defaults (`liga clig calt kern` on).
+pub fn font_features(style: &Style) -> Option<Rc<str>> {
+    let (on, off) = style.font_variant;
+    if on == 0 && off == 0 && style.font_feature_settings.is_none() && style.font_synthesis_off == 0 && style.font_alternates_features.is_none() {
+        return None;
+    }
+    let mut out = alloc::string::String::new();
+    // pseudo-features for the host: synthesis switched off
+    if style.font_synthesis_off & 1 != 0 {
+        out.push_str("_synw=0");
+    }
+    if style.font_synthesis_off & 2 != 0 {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str("_syns=0");
+    }
+    for (i, tag) in crate::css::FONT_FEATURES.iter().enumerate() {
+        let v = if on & (1 << i) != 0 { "1" } else if off & (1 << i) != 0 { "0" } else { continue };
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(tag);
+        out.push('=');
+        out.push_str(v);
+    }
+    if let Some(fs) = &style.font_alternates_features {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(fs);
+    }
+    if let Some(fs) = &style.font_feature_settings {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(fs);
+    }
+    if out.is_empty() { None } else { Some(Rc::from(out.as_str())) }
 }
 
 impl Font {
     pub fn of(style: &Style) -> Font {
-        Font { size: style.font_size, weight: style.font_weight, italic: style.font_italic, family: style.font_family, names: style.font_names.clone() }
+        Font { size: style.font_size, weight: style.font_weight, italic: style.font_italic, family: style.font_family, names: style.font_names.clone(), features: font_features(style), stretch: style.font_stretch }
     }
     pub fn is_bold(&self) -> bool {
         self.weight >= 600
@@ -206,6 +252,10 @@ pub enum Command {
         family: FontFamily,
         /// CSS `font-family` list for hosts that resolve named/web fonts.
         family_names: Option<Rc<str>>,
+        /// OpenType feature changes (see `Font::features`).
+        features: Option<Rc<str>>,
+        /// `font-stretch` percent.
+        stretch: u16,
         /// bit 0 underline, bit 1 line-through, bit 2 overline
         decoration: u8,
         width: f32,

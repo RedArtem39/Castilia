@@ -1178,8 +1178,8 @@ impl<F: Fetcher + 'static, T: FontMetrics + GlyphSource> View<F, T> {
 
     fn text_cmd(&self, i: usize) -> Option<(&str, f32, f32, Font, f32)> {
         match self.display.commands.get(i)? {
-            Command::Text { text, x, y, size, weight, italic, family, family_names, letter_spacing, blur, .. } if *blur <= 0.0 => {
-                Some((text.as_str(), *x, *y, Font { size: *size, weight: *weight, italic: *italic, family: *family, names: family_names.clone() }, *letter_spacing))
+            Command::Text { text, x, y, size, weight, italic, family, family_names, features, stretch, letter_spacing, blur, .. } if *blur <= 0.0 => {
+                Some((text.as_str(), *x, *y, Font { size: *size, weight: *weight, italic: *italic, family: *family, names: family_names.clone(), features: features.clone(), stretch: *stretch }, *letter_spacing))
             }
             _ => None,
         }
