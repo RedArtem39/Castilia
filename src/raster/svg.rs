@@ -153,9 +153,9 @@ impl Svg {
     fn viewport_transform(&self, node: NodeId, w: f32, h: f32) -> Mat {
         let vb = if node == self.root { self.view_box } else { attr(&self.doc, node, "viewBox").map(numbers).filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0).map(|v| [v[0], v[1], v[2], v[3]]) };
         let Some(v) = vb else {
-            // no viewBox: user units are px of the intrinsic size, scaled to the box
-            let (iw, ih) = if node == self.root { (self.width, self.height) } else { (w, h) };
-            return Mat([w / iw.max(1e-3), 0.0, 0.0, h / ih.max(1e-3), 0.0, 0.0]);
+            // no viewBox: user units stay CSS pixels whatever size the box has (content is clipped, not scaled)
+            let _ = (w, h);
+            return Mat::IDENTITY;
         };
         let par = attr(&self.doc, node, "preserveAspectRatio").unwrap_or("xMidYMid meet");
         let (sx, sy) = (w / v[2], h / v[3]);
@@ -212,8 +212,44 @@ impl Svg {
         out
     }
 
+    /// Applies `clip-path="url(#id)"` (user-space clip paths) around the element's own painting.
     #[allow(clippy::too_many_arguments)]
     fn element(&self, node: NodeId, m: &Mat, parent: &Style, out: &mut dyn FnMut(Path, &Paint, bool), depth: &mut u32, vw: f32, vh: f32) {
+        let clip = attr(&self.doc, node, "clip-path").map(|s| s.to_string()).or_else(|| {
+            attr(&self.doc, node, "style").and_then(|st| parse_decls(st).into_iter().rev().find(|(k, _)| k == "clip-path").map(|(_, v)| v))
+        });
+        let target = clip.as_deref().and_then(|c| c.trim().strip_prefix("url(")).and_then(|c| c.strip_suffix(')')).map(|c| c.trim().trim_matches(|ch| ch == '"' || ch == '\'').trim_start_matches('#').to_string()).and_then(|id| self.ids.get(&id).copied()).filter(|&c| tag(&self.doc, c) == "clippath");
+        let Some(cp) = target.filter(|_| *depth < 32) else {
+            return self.element_inner(node, m, parent, out, depth, vw, vh);
+        };
+        let mut em = *m;
+        if let Some(tf) = self.declarations(node).iter().rev().find(|(k, _)| k == "transform").map(|(_, v)| v.clone()) {
+            em = em.then(&parse_transform(&tf));
+        }
+        if let Some(tf) = attr(&self.doc, cp, "transform") {
+            em = em.then(&parse_transform(tf));
+        }
+        let mut region = Path::new();
+        {
+            let mut collect = |p: Path, _: &Paint, _: bool| region.contours.extend(p.contours);
+            *depth += 1;
+            let st = Style::default();
+            for &c in &self.doc.nodes[cp].children {
+                self.element_inner(c, &em, &st, &mut collect, depth, vw, vh);
+            }
+            *depth -= 1;
+        }
+        let big = super::path::IRect { x0: -16384, y0: -16384, x1: 16384, y1: 16384 };
+        let Some(mask) = super::path::fill_mask_rule(&region, big, false) else { return };
+        let mask = alloc::rc::Rc::new(mask);
+        let mut clipped = |p: Path, paint: &Paint, eo: bool| {
+            out(p, &Paint::Clipped { inner: alloc::boxed::Box::new(paint.clone()), clip: mask.clone() }, eo);
+        };
+        self.element_inner(node, m, parent, &mut clipped, depth, vw, vh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn element_inner(&self, node: NodeId, m: &Mat, parent: &Style, out: &mut dyn FnMut(Path, &Paint, bool), depth: &mut u32, vw: f32, vh: f32) {
         let t = tag(&self.doc, node);
         if t.is_empty() || matches!(t.as_str(), "defs" | "style" | "title" | "desc" | "metadata" | "lineargradient" | "radialgradient" | "clippath" | "mask" | "pattern" | "filter" | "symbol" | "marker" | "script") {
             return;
@@ -354,9 +390,81 @@ impl Svg {
             PaintSrc::Color(c) => Some(Paint::Solid(a(*c))),
             PaintSrc::Url(id, fallback) => {
                 let Some(&g) = self.ids.get(id) else { return fallback.map(|c| Paint::Solid(a(c))) };
+                if tag(&self.doc, g) == "pattern" {
+                    return self.pattern(g, m, p, opacity).or_else(|| fallback.map(|c| Paint::Solid(a(c))));
+                }
                 self.gradient(g, m, p, opacity, 0).or_else(|| fallback.map(|c| Paint::Solid(a(c))))
             }
         }
+    }
+
+    /// `<pattern>`: renders one tile at device resolution and repeats it.
+    fn pattern(&self, g: NodeId, m: &Mat, p: &Path, opacity: f32) -> Option<Paint> {
+        let (bx, by, bx1, by1) = p.bounds()?;
+        let (bw, bh) = (bx1 - bx, by1 - by);
+        let units_user = attr(&self.doc, g, "patternUnits").is_some_and(|u| u == "userSpaceOnUse");
+        let content_bbox = attr(&self.doc, g, "patternContentUnits").is_some_and(|u| u == "objectBoundingBox");
+        let num = |n: &str, of: f32| -> f32 {
+            let Some(v) = attr(&self.doc, g, n) else { return 0.0 };
+            let v = v.trim();
+            if units_user {
+                length(v, of).unwrap_or(0.0)
+            } else if let Some(pc) = v.strip_suffix('%') {
+                pc.trim().parse::<f32>().unwrap_or(0.0) / 100.0
+            } else {
+                v.parse::<f32>().unwrap_or(0.0)
+            }
+        };
+        let (mut x, mut y, mut w, mut h) = (num("x", bw), num("y", bh), num("width", bw), num("height", bh));
+        if !units_user {
+            x = bx + x * bw;
+            y = by + y * bh;
+            w *= bw;
+            h *= bh;
+        }
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let pt_m = attr(&self.doc, g, "patternTransform").map(parse_transform).unwrap_or(Mat::IDENTITY);
+        let to_dev = m.then(&pt_m).then(&Mat::translate(x, y));
+        let s = to_dev.scale().clamp(0.05, 8.0);
+        let tw = ((w * s) as usize).clamp(1, 2048);
+        let th = ((h * s) as usize).clamp(1, 2048);
+        let (sx, sy) = (tw as f32 / w, th as f32 / h);
+        let scale_m = Mat([sx, 0.0, 0.0, sy, 0.0, 0.0]);
+        let mut content = if attr(&self.doc, g, "viewBox").is_some() {
+            scale_m.then(&self.viewport_transform(g, w, h))
+        } else {
+            scale_m.then(&Mat::translate(-x + if units_user { 0.0 } else { 0.0 }, -y))
+        };
+        if attr(&self.doc, g, "viewBox").is_none() && !units_user {
+            // tile origin is at (x, y) in user space; content is in user space too
+        }
+        if content_bbox && attr(&self.doc, g, "viewBox").is_none() {
+            content = content.then(&Mat([bw, 0.0, 0.0, bh, bx, by]));
+        }
+        let mut tile = alloc::vec![0u32; tw * th];
+        let limit = super::path::IRect { x0: 0, y0: 0, x1: tw as i32, y1: th as i32 };
+        let mut depth = 8;
+        let mut draw = |path: Path, paint: &Paint, eo: bool| {
+            let Some(mask) = super::path::fill_mask_rule(&path, limit, eo) else { return };
+            let a = mask.area;
+            for yy in a.y0..a.y1 {
+                for xx in a.x0..a.x1 {
+                    let cov = mask.get(xx, yy) as u32;
+                    if cov == 0 {
+                        continue;
+                    }
+                    let c = paint.at_premul(xx as f32 + 0.5, yy as f32 + 0.5);
+                    let d = &mut tile[yy as usize * tw + xx as usize];
+                    *d = super::over(super::scale(c, cov), *d);
+                }
+            }
+        };
+        self.children(g, &content, &Style::default(), &mut draw, &mut depth, w, h);
+        let inv = to_dev.then(&Mat([1.0 / sx, 0.0, 0.0, 1.0 / sy, 0.0, 0.0])).invert()?;
+        let alpha = ((opacity.clamp(0.0, 1.0) * 255.0) + 0.5) as u32;
+        Some(Paint::Pattern { inv, tw, th, tile: alloc::rc::Rc::new(tile), alpha })
     }
 
     fn gradient(&self, g: NodeId, m: &Mat, p: &Path, opacity: f32, depth: u32) -> Option<Paint> {
@@ -423,6 +531,10 @@ pub enum Paint {
     /// Gradient in its own space: `inv` maps device points there.
     Linear { inv: Mat, from: Pt, to: Pt, stops: Vec<(f32, u32)> },
     Radial { inv: Mat, center: Pt, radius: f32, stops: Vec<(f32, u32)> },
+    /// Repeating tile: `inv` maps device points to tile pixels; the tile is premultiplied ARGB.
+    Pattern { inv: Mat, tw: usize, th: usize, tile: alloc::rc::Rc<Vec<u32>>, alpha: u32 },
+    /// Another paint seen through a device-space coverage mask (`clip-path`).
+    Clipped { inner: alloc::boxed::Box<Paint>, clip: alloc::rc::Rc<super::path::Mask> },
 }
 
 impl Paint {
@@ -442,6 +554,32 @@ impl Paint {
                 let d = math::sqrt32((p.x - center.x) * (p.x - center.x) + (p.y - center.y) * (p.y - center.y));
                 stop_color(stops, d / radius)
             }
+            Paint::Pattern { .. } | Paint::Clipped { .. } => {
+                let c = self.at_premul(x, y);
+                let a = c >> 24;
+                if a == 0 {
+                    return 0;
+                }
+                let un = |v: u32| ((v * 255 + a / 2) / a).min(255);
+                a << 24 | un((c >> 16) & 255) << 16 | un((c >> 8) & 255) << 8 | un(c & 255)
+            }
+        }
+    }
+
+    /// Premultiplied color at a device point (patterns sample their tile directly).
+    pub fn at_premul(&self, x: f32, y: f32) -> u32 {
+        match self {
+            Paint::Pattern { inv, tw, th, tile, alpha } => {
+                let p = inv.apply(pt(x, y));
+                let u = (math::floor32(p.x) as i64).rem_euclid(*tw as i64) as usize;
+                let v = (math::floor32(p.y) as i64).rem_euclid(*th as i64) as usize;
+                super::scale(tile[v * tw + u], *alpha)
+            }
+            Paint::Clipped { inner, clip } => {
+                let cov = clip.get(math::floor32(x) as i32, math::floor32(y) as i32) as u32;
+                if cov == 0 { 0 } else { super::scale(inner.at_premul(x, y), cov) }
+            }
+            other => super::premul(other.at(x, y)),
         }
     }
 }

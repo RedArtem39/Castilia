@@ -154,7 +154,7 @@ impl GlyphCache {
     }
 }
 
-fn premul(c: u32) -> u32 {
+pub(crate) fn premul(c: u32) -> u32 {
     let a = c >> 24;
     if a == 255 {
         return c;
@@ -165,7 +165,7 @@ fn premul(c: u32) -> u32 {
 
 /// `src` over `dst`, both premultiplied.
 #[inline]
-fn over(src: u32, dst: u32) -> u32 {
+pub(crate) fn over(src: u32, dst: u32) -> u32 {
     let sa = src >> 24;
     if sa == 255 {
         return src;
@@ -185,7 +185,7 @@ fn over(src: u32, dst: u32) -> u32 {
 
 /// Scale a premultiplied color by coverage `c` (0..=255).
 #[inline]
-fn scale(p: u32, c: u32) -> u32 {
+pub(crate) fn scale(p: u32, c: u32) -> u32 {
     if c >= 255 {
         return p;
     }
@@ -397,6 +397,9 @@ impl<'a> Painter<'a> {
         if w.iter().all(|&x| x <= 0.0) || styles.iter().all(|&s| s == 0) {
             return;
         }
+        // collapsed table borders can be wider than their box: grow the box to hold them
+        let grown = Rect { x: r.x, y: r.y, width: r.width.max(w[1] + w[3]), height: r.height.max(w[0] + w[2]) };
+        let r = &grown;
         let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.width, r.y + r.height);
         let uniform = colors.iter().all(|c| *c == colors[0]) && styles.iter().all(|s| *s == styles[0]);
         // ring between the border edge and the padding edge
@@ -665,6 +668,10 @@ fn vector(st: &mut State, rect: &Rect, img: &svg::Svg, opacity: f32) {
         }
         match paint {
             svg::Paint::Solid(c) => st.blend_mask(&m, c),
+            svg::Paint::Pattern { .. } | svg::Paint::Clipped { .. } => {
+                let pp = paint.clone();
+                st.blend_shaded(&m, |x, y| pp.at_premul(x, y))
+            }
             other => st.blend_shaded(&m, |x, y| premul(other.at(x, y))),
         }
     }

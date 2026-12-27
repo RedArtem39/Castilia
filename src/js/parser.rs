@@ -90,7 +90,9 @@ pub fn parse_program(src: &str, interner: &mut Interner, is_module: bool) -> PRe
     }
     let b = p.blocks.pop().expect("block");
     let f = p.fns.pop().expect("fn");
-    Ok(Program { body: Block { stmts, lets: b.lets, funcs: b.funcs }, var_names: f.vars, is_module, source: program_src })
+    let prog = Program { body: Block { stmts, lets: b.lets, funcs: b.funcs }, var_names: f.vars, is_module, source: program_src };
+    super::early::check_program(&prog, p.interner)?;
+    Ok(prog)
 }
 
 /// Parse a function body or expression text used by `new Function` and attribute handlers.

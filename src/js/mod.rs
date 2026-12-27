@@ -1,5 +1,6 @@
 //! ECMAScript engine: lexer, parser, tree-walking interpreter and the DOM bindings.
 pub mod ast;
+pub mod early;
 pub mod bigint;
 pub mod builtins;
 pub mod dom;
