@@ -69,7 +69,14 @@ pub enum Pseudo {
     Optional,
     AnyLink,
     Lang(String),
-    /// Dynamic state we never match (`:hover`, `:focus`, ...).
+    Hover,
+    Active,
+    Focus,
+    FocusWithin,
+    FocusVisible,
+    Target,
+    PlaceholderShown,
+    /// Dynamic state we never match (`:visited`, `:fullscreen`, ...).
     Never,
 }
 
@@ -567,8 +574,15 @@ fn parse_pseudo_class(p: &mut Parser, name: &str) -> Option<(Pseudo, u32)> {
         "required" => Pseudo::Required,
         "optional" => Pseudo::Optional,
         "link" | "any-link" => Pseudo::AnyLink,
-        "hover" | "focus" | "active" | "visited" | "focus-within" | "focus-visible" | "target"
-        | "target-within" | "placeholder-shown" | "read-only" | "read-write" | "valid" | "invalid"
+        "hover" => Pseudo::Hover,
+        "active" => Pseudo::Active,
+        "focus" => Pseudo::Focus,
+        "focus-within" => Pseudo::FocusWithin,
+        "focus-visible" => Pseudo::FocusVisible,
+        "target" => Pseudo::Target,
+        "placeholder-shown" => Pseudo::PlaceholderShown,
+        "visited"
+        | "target-within" | "read-only" | "read-write" | "valid" | "invalid"
         | "in-range" | "out-of-range" | "indeterminate" | "default" | "fullscreen" | "modal"
         | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "defined" | "popover-open"
         | "open" | "paused" | "playing" | "local-link" | "blank" | "host" | "first" | "left" | "right"
@@ -632,6 +646,17 @@ fn pseudo_matches(doc: &Document, node: NodeId, pseudo: &Pseudo) -> bool {
     let n = &doc.nodes[node];
     match pseudo {
         Pseudo::Never => false,
+        Pseudo::Hover => doc.ui.get().hover.is_some_and(|h| doc.is_inclusive_ancestor(node, h)),
+        Pseudo::Active => doc.ui.get().active.is_some_and(|h| doc.is_inclusive_ancestor(node, h)),
+        Pseudo::Focus => doc.ui.get().focus == Some(node),
+        Pseudo::FocusVisible => doc.ui.get().focus == Some(node) && doc.ui.get().focus_visible,
+        Pseudo::FocusWithin => doc.ui.get().focus.is_some_and(|f| doc.is_inclusive_ancestor(node, f)),
+        Pseudo::Target => doc.ui.get().target == Some(node),
+        Pseudo::PlaceholderShown => {
+            matches!(n.tag(), Some("input" | "textarea"))
+                && n.attribute("placeholder").is_some()
+                && if n.tag() == Some("textarea") { n.children.is_empty() } else { n.attribute("value").is_none_or(str::is_empty) }
+        }
         Pseudo::FirstChild => element_siblings(doc, node).first() == Some(&node),
         Pseudo::LastChild => element_siblings(doc, node).last() == Some(&node),
         Pseudo::OnlyChild => element_siblings(doc, node).len() == 1,

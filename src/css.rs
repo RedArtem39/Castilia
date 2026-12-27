@@ -331,6 +331,8 @@ pub struct Style {
     pub visibility_visible: bool,
     pub opacity: f32,
     pub pointer_events: bool,
+    /// `cursor` keyword as an index into [`CURSORS`] (0 = auto).
+    pub cursor: u8,
     pub appearance_none: bool,
 
     pub width: Dim,
@@ -461,6 +463,7 @@ impl Style {
             visibility_visible: true,
             opacity: 1.0,
             pointer_events: true,
+            cursor: 0,
             appearance_none: false,
             width: Dim::Auto,
             height: Dim::Auto,
@@ -580,6 +583,7 @@ impl Style {
         s.overflow_wrap_break = parent.overflow_wrap_break;
         s.visibility_visible = parent.visibility_visible;
         s.pointer_events = parent.pointer_events;
+        s.cursor = parent.cursor;
         s.rtl = parent.rtl;
         s.list_style_type = parent.list_style_type;
         s.list_style_inside = parent.list_style_inside;
@@ -2433,14 +2437,18 @@ fn copy_property(dst: &mut Style, src: &Style, name: &str) {
         "content" => cp!(content),
         "border-collapse" => cp!(border_collapse),
         "pointer-events" => cp!(pointer_events),
+        "cursor" => cp!(cursor),
         _ => {}
     }
 }
 
+/// `cursor` keywords in the order of `Style::cursor`.
+pub const CURSORS: &[&str] = &["auto", "default", "pointer", "text", "wait", "move", "not-allowed", "crosshair", "help", "grab", "grabbing", "none", "progress", "col-resize", "row-resize", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "zoom-in", "zoom-out", "copy", "context-menu", "cell", "vertical-text", "alias", "no-drop", "all-scroll", "n-resize", "e-resize", "s-resize", "w-resize", "ne-resize", "nw-resize", "se-resize", "sw-resize"];
+
 const INHERITED: &[&str] = &[
     "color", "font-size", "font-weight", "font-style", "font-family", "line-height", "text-align", "text-indent",
     "text-transform", "letter-spacing", "word-spacing", "white-space", "visibility", "list-style-type",
-    "border-collapse", "pointer-events",
+    "border-collapse", "pointer-events", "cursor",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -2626,6 +2634,13 @@ fn apply(style: &mut Style, name: &str, value: &str, parent: Option<&Style>, ini
             }
         }
         "pointer-events" => style.pointer_events = lv != "none",
+        "cursor" => {
+            // `url(...) x y, fallback`: the keyword after the images
+            let kw = lv.rsplit(',').next().unwrap_or("").trim();
+            if let Some(i) = CURSORS.iter().position(|c| *c == kw) {
+                style.cursor = i as u8;
+            }
+        }
         "appearance" | "-webkit-appearance" | "-moz-appearance" => style.appearance_none = lv == "none",
         "width" | "inline-size" => {
             if let Some(d) = dim(value) {

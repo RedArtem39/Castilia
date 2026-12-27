@@ -13,6 +13,7 @@ pub mod css;
 pub mod cssload;
 mod css_values;
 pub mod dom;
+pub mod embed;
 pub mod encoding;
 mod entities;
 pub mod html;
@@ -30,13 +31,15 @@ pub mod page;
 pub mod platform;
 mod presentation;
 pub mod selector;
+pub mod raster;
 pub mod shadow;
+pub mod xml;
 
 
 pub use config::{EngineConfig, ExecMode};
 pub use css::Viewport;
 pub use dom::{Document, Node, NodeId, NodeKind};
-pub use layout::{Command, DisplayList, Font, FontMetrics, HitRegion, Rect};
+pub use layout::{Command, DisplayList, Font, FontMetrics, HitRegion, Rect, Scroller};
 pub use page::Page;
 
 /// Parse a page and produce platform-independent drawing commands.
@@ -100,8 +103,9 @@ pub(crate) fn embedded_css(document: &Document, link_css: &alloc::collections::B
 
 pub(crate) fn render_document(document: &Document, sheet: &css::StyleSheet, viewport: Viewport, fonts: &dyn FontMetrics) -> DisplayList {
     let styles = css::compute_styles(document, sheet, viewport);
-    let first = layout::layout(document, &styles, viewport, fonts);
+    let mut first = layout::layout(document, &styles, viewport, fonts);
     if !sheet.has_container {
+        find_scrollers(document, &styles, &mut first);
         return first;
     }
     // Container queries depend on laid-out sizes: restyle with the sizes from the first pass.
@@ -111,7 +115,51 @@ pub(crate) fn render_document(document: &Document, sheet: &css::StyleSheet, view
     // a third pass settles nested containers whose size depends on outer query results
     let sizes: alloc::collections::BTreeMap<NodeId, (f32, f32)> = second.container_sizes.iter().map(|&(id, w, h)| (id, (w, h))).collect();
     let styles = css::compute_styles_with(document, sheet, viewport, &sizes);
-    layout::layout(document, &styles, viewport, fonts)
+    let mut list = layout::layout(document, &styles, viewport, fonts);
+    find_scrollers(document, &styles, &mut list);
+    list
+}
+
+/// Record the scroll containers of a laid-out page with the size of their content, measured from
+/// the hit regions of their descendants (shifted back by the container's current scroll offset).
+fn find_scrollers(document: &Document, styles: &css::Styles, list: &mut DisplayList) {
+    use alloc::collections::BTreeMap;
+    let mut boxes: BTreeMap<NodeId, Rect> = BTreeMap::new();
+    for h in &list.hit_regions {
+        boxes.entry(h.node).or_insert(h.rect);
+    }
+    let html = document.nodes[document.root].children.iter().copied().find(|&c| document.nodes[c].tag() == Some("html"));
+    let mut out = alloc::vec::Vec::new();
+    for (&node, &rect) in &boxes {
+        if node >= document.nodes.len() || Some(node) == html || node == document.body {
+            continue;
+        }
+        let s = styles.get(node);
+        if !(s.overflow_x.clips() || s.overflow_y.clips()) {
+            continue;
+        }
+        let bw = |i: usize| if s.border_style[i].visible() { s.border_width[i] } else { 0.0 };
+        let port = Rect { x: rect.x + bw(3), y: rect.y + bw(0), width: (rect.width - bw(1) - bw(3)).max(0.0), height: (rect.height - bw(0) - bw(2)).max(0.0) };
+        let (sx, sy) = document.scroll.get(&node).copied().unwrap_or((0.0, 0.0));
+        let (mut right, mut bottom) = (port.x + port.width, port.y + port.height);
+        for h in &list.hit_regions {
+            if h.node != node && document.is_inclusive_ancestor(node, h.node) {
+                right = right.max(h.rect.x + h.rect.width + sx);
+                bottom = bottom.max(h.rect.y + h.rect.height + sy);
+            }
+        }
+        let user = |o: css::Overflow| matches!(o, css::Overflow::Auto | css::Overflow::Scroll);
+        out.push(layout::Scroller { node, rect, port, content_width: right - port.x, content_height: bottom - port.y, user_x: user(s.overflow_x), user_y: user(s.overflow_y) });
+    }
+    list.scrollers = out;
+    for &node in boxes.keys() {
+        if node < document.nodes.len() {
+            let c = styles.get(node).cursor;
+            if c != 0 {
+                list.cursors.insert(node, c);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

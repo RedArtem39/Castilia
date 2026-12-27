@@ -26,10 +26,10 @@ pub fn setup(it: &mut Interp) {
         ("innerHeight", |it, _| Ok(Value::Num(it.dom.viewport.1 as f64))),
         ("outerWidth", |it, _| Ok(Value::Num(it.dom.viewport.0 as f64))),
         ("outerHeight", |it, _| Ok(Value::Num(it.dom.viewport.1 as f64 + 80.0))),
-        ("scrollX", |it, _| Ok(Value::Num(it.dom.scroll.0 as f64))),
-        ("scrollY", |it, _| Ok(Value::Num(it.dom.scroll.1 as f64))),
-        ("pageXOffset", |it, _| Ok(Value::Num(it.dom.scroll.0 as f64))),
-        ("pageYOffset", |it, _| Ok(Value::Num(it.dom.scroll.1 as f64))),
+        ("scrollX", |it, _| Ok(Value::Num(viewport_scroll(it).0 as f64))),
+        ("scrollY", |it, _| Ok(Value::Num(viewport_scroll(it).1 as f64))),
+        ("pageXOffset", |it, _| Ok(Value::Num(viewport_scroll(it).0 as f64))),
+        ("pageYOffset", |it, _| Ok(Value::Num(viewport_scroll(it).1 as f64))),
     ] {
         it.def_getter(&g, name, f);
     }
@@ -37,7 +37,16 @@ pub fn setup(it: &mut Interp) {
         it.define_data(&g, Key::str(n), v, ALL);
     }
     it.def_getter(&g, "origin", |it, _| Ok(Value::string(Url::parse(&it.dom.base_url, None).map(|u| u.origin()).unwrap_or_else(|| "null".into()))));
-    for n in ["scrollTo", "scroll", "scrollBy", "focus", "blur", "stop", "print", "moveTo", "resizeTo", "close"] {
+    // window.scrollTo(x, y) / scrollTo({left, top}) / scrollBy: move the viewport
+    for (n, by) in [("scrollTo", false), ("scroll", false), ("scrollBy", true)] {
+        let f: NativeFn = if by {
+            |it, c| scroll_call(it, c, None, true)
+        } else {
+            |it, c| scroll_call(it, c, None, false)
+        };
+        it.def_method(&g, n, 2, f);
+    }
+    for n in ["focus", "blur", "stop", "print", "moveTo", "resizeTo", "close"] {
         it.def_method(&g, n, 0, |_, _| Ok(Value::Undefined));
     }
     it.def_method(&g, "alert", 1, |it, c| {
@@ -951,3 +960,59 @@ fn match_media(it: &mut Interp, c: &Call) -> Res {
 
 #[allow(dead_code)]
 fn unused(_: NodeKind) {}
+
+/// The viewport scroll offset (kept in the document under its root node).
+pub fn viewport_scroll(it: &mut Interp) -> (f32, f32) {
+    match it.doc() {
+        Some(d) => d.scroll.get(&d.root).copied().unwrap_or((0.0, 0.0)),
+        None => it.dom.scroll,
+    }
+}
+
+/// `scrollTo`/`scrollBy` on the window (`node` = None) or an element. Offsets are clamped to the
+/// scrollable range the last layout reported (`dom.scroll_limits`).
+pub fn scroll_call(it: &mut Interp, c: &Call, node: Option<crate::dom::NodeId>, by: bool) -> Res<Value> {
+    let (mut x, mut y): (Option<f64>, Option<f64>) = (None, None);
+    match c.args.first() {
+        Some(Value::Obj(_)) => {
+            let o = c.args[0].clone();
+            for (k, slot) in [("left", &mut x), ("top", &mut y)] {
+                let v = it.get_str(&o, k)?;
+                if !matches!(v, Value::Undefined) {
+                    *slot = Some(it.to_number(&v)?);
+                }
+            }
+        }
+        Some(v) => {
+            let v = v.clone();
+            x = Some(it.to_number(&v)?);
+            if let Some(w) = c.args.get(1).cloned() {
+                y = Some(it.to_number(&w)?);
+            }
+        }
+        None => {}
+    }
+    scroll_apply(it, node, x, y, by);
+    Ok(Value::Undefined)
+}
+
+pub fn scroll_apply(it: &mut Interp, node: Option<crate::dom::NodeId>, x: Option<f64>, y: Option<f64>, by: bool) {
+    let Some(doc) = it.doc() else { return };
+    let key = node.unwrap_or(doc.root);
+    let cur = doc.scroll.get(&key).copied().unwrap_or((0.0, 0.0));
+    let fin = |v: Option<f64>, base: f32| -> f32 {
+        match v {
+            Some(n) if n.is_finite() => if by { base + n as f32 } else { n as f32 },
+            _ => base,
+        }
+    };
+    let (mx, my) = it.dom.scroll_limits.get(&key).copied().unwrap_or((f32::MAX, f32::MAX));
+    let next = (fin(x, cur.0).clamp(0.0, mx.max(0.0)), fin(y, cur.1).clamp(0.0, my.max(0.0)));
+    if next != cur {
+        let doc = it.doc().unwrap();
+        doc.scroll.insert(key, next);
+        it.dom.scroll = if node.is_none() { next } else { it.dom.scroll };
+        it.dom.dirty = true;
+        it.dom.scrolled.push(node);
+    }
+}

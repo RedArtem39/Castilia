@@ -81,6 +81,13 @@ pub struct DomState {
     pub rects: BTreeMap<usize, [f32; 4]>,
     pub viewport: (f32, f32),
     pub scroll: (f32, f32),
+    /// Largest scroll offsets per scroll container (document root = viewport) from the last layout.
+    pub scroll_limits: alloc::collections::BTreeMap<NodeId, (f32, f32)>,
+    /// Scroll containers scripts scrolled since the last frame (`None` = the viewport); the
+    /// embedder fires `scroll` events for them.
+    pub scrolled: Vec<Option<NodeId>>,
+    /// Element a script asked to bring into view (`scrollIntoView`).
+    pub scroll_into_view: Option<NodeId>,
     pub focused: Option<NodeId>,
     pub focus_value: Option<String>,
     pub ready_state: &'static str,
@@ -120,6 +127,9 @@ impl Default for DomState {
             rects: BTreeMap::new(),
             viewport: (1024.0, 768.0),
             scroll: (0.0, 0.0),
+            scroll_limits: alloc::collections::BTreeMap::new(),
+            scrolled: Vec::new(),
+            scroll_into_view: None,
             focused: None,
             focus_value: None,
             ready_state: "loading",

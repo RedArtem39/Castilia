@@ -305,6 +305,21 @@ impl Runtime {
         });
     }
 
+    /// Scroll ranges from the last layout (document root = viewport), used to clamp script scrolls.
+    pub fn set_scroll_limits(&mut self, limits: BTreeMap<NodeId, (f32, f32)>) {
+        self.interp.dom.scroll_limits = limits;
+    }
+
+    /// Scroll containers scripts moved since the last call (`None` = the viewport).
+    pub fn take_scrolled(&mut self) -> Vec<Option<NodeId>> {
+        core::mem::take(&mut self.interp.dom.scrolled)
+    }
+
+    /// Element a script passed to `scrollIntoView` since the last call.
+    pub fn take_scroll_into_view(&mut self) -> Option<NodeId> {
+        self.interp.dom.scroll_into_view.take()
+    }
+
     pub fn last_event_prevented(&self) -> bool {
         self.interp.last_prevented
     }

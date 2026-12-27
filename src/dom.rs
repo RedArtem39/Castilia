@@ -44,6 +44,21 @@ impl Node {
     }
 }
 
+/// Interaction state that selectors observe (`:hover`, `:active`, `:focus`, ...). The embedder
+/// (see `crate::embed`) updates it from input events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiState {
+    /// Deepest element under the pointer; it and its ancestors match `:hover`.
+    pub hover: Option<NodeId>,
+    /// Element being pressed; it and its ancestors match `:active`.
+    pub active: Option<NodeId>,
+    pub focus: Option<NodeId>,
+    /// Focus came from the keyboard (or is in a text field): `:focus-visible` matches.
+    pub focus_visible: bool,
+    /// The element named by the URL fragment (`:target`).
+    pub target: Option<NodeId>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub nodes: Vec<Node>,
@@ -61,9 +76,25 @@ pub struct Document {
     pub sheet_override: alloc::collections::BTreeMap<NodeId, alloc::string::String>,
     /// Ids of collected nodes (tombstones) that `push` reuses.
     pub free: Vec<NodeId>,
+    /// Pointer, focus and target state for dynamic pseudo-classes.
+    pub ui: core::cell::Cell<UiState>,
+    /// Scroll offsets of scroll containers (`overflow: auto|scroll|hidden`), applied by layout.
+    pub scroll: alloc::collections::BTreeMap<NodeId, (f32, f32)>,
 }
 
 impl Document {
+    /// Is `node` `ancestor` or inside it (light tree)?
+    pub fn is_inclusive_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            if id == ancestor {
+                return true;
+            }
+            cur = self.nodes.get(id).and_then(|n| n.parent);
+        }
+        false
+    }
+
     pub fn create_element(&mut self, tag: &str) -> NodeId {
         self.push(
             NodeKind::Element {
@@ -237,6 +268,8 @@ impl Document {
             adopted_css: alloc::collections::BTreeMap::new(),
             sheet_override: alloc::collections::BTreeMap::new(),
             free: Vec::new(),
+            ui: core::cell::Cell::new(UiState::default()),
+            scroll: alloc::collections::BTreeMap::new(),
         };
         document.root = document.push(NodeKind::Document, None);
         let html = document.push(

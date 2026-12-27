@@ -32,3 +32,10 @@ required-features = ["host-net"]
 [[example]]
 name = "sitecheck"
 required-features = ["host-net"]
+
+[[example]]
+name = "wpt"
+required-features = ["host-net"]
+
+[[example]]
+name = "t262"

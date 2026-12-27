@@ -393,7 +393,14 @@ fn load_page_mode<F: Fetcher>(
     let transport = response.content_type.as_deref().and_then(crate::encoding::charset_from_content_type);
     let html_source = crate::encoding::decode(&response.body, transport);
     let mut warnings = Vec::new();
-    let mut document = html::parse(&html_source);
+    let xhtml = match response.content_type.as_deref() {
+        Some(ct) => crate::xml::is_xhtml_type(ct),
+        None => {
+            let path = response.final_url.split(['?', '#']).next().unwrap_or("");
+            path.ends_with(".xht") || path.ends_with(".xhtml")
+        }
+    };
+    let mut document = if xhtml { crate::xml::parse(&html_source).unwrap_or_else(|| html::parse(&html_source)) } else { html::parse(&html_source) };
     let base = document
         .nodes
         .iter()

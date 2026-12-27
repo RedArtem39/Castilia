@@ -80,7 +80,9 @@ struct WebFace {
 /// generic families (sans-serif, serif, monospace, system-ui), each regular and bold. Characters a
 /// font lacks fall through the family list like in a browser.
 pub struct SystemFont {
-    fonts: [Option<Rc<Fnt>>; 8],
+    fonts: [Option<Rc<Fnt>>; 16],
+    /// Face ids handed out to the rasterizer: (font, weight for variable fonts).
+    faces: RefCell<Vec<(Rc<Fnt>, u16)>>,
     database: Database,
     /// Lowercase family name → name as the system spells it.
     system_names: HashMap<String, String>,
@@ -138,17 +140,15 @@ impl SystemFont {
         let serif = [Family::Name("Liberation Serif"), Family::Name("Times New Roman"), Family::Name("DejaVu Serif"), Family::Serif];
         let mono = [Family::Name("DejaVu Sans Mono"), Family::Name("Liberation Mono"), Family::Name("Courier New"), Family::Monospace];
         let system = [Family::Name("Segoe UI"), Family::Name("Inter"), Family::Name("Cantarell"), Family::Name("Liberation Sans"), Family::SansSerif];
-        let fonts = [
-            load(&database, &serif, 400, false),
-            load(&database, &serif, 700, false),
-            load(&database, &sans, 400, false),
-            load(&database, &sans, 700, false),
-            load(&database, &mono, 400, false),
-            load(&database, &mono, 700, false),
-            load(&database, &system, 400, false),
-            load(&database, &system, 700, false),
-        ]
-        .map(|f| f.map(Rc::new));
+        let mut fonts: [Option<Rc<Fnt>>; 16] = Default::default();
+        for (i, fam) in [&serif[..], &sans[..], &mono[..], &system[..]].iter().enumerate() {
+            for (j, (w, it)) in [(400, false), (700, false), (400, true), (700, true)].iter().enumerate() {
+                // fontdb answers an italic query with the upright face when there is no italic;
+                // keep only real italics so the rasterizer can slant the upright one instead
+                let f = load(&database, fam, *w, *it).filter(|f| !*it || f.face.is_italic() || f.face.is_oblique());
+                fonts[i * 4 + j] = f.map(Rc::new);
+            }
+        }
         if fonts.iter().all(|f| f.is_none()) {
             return Err("no system fonts found".into());
         }
@@ -160,6 +160,7 @@ impl SystemFont {
         }
         Ok(Self {
             fonts,
+            faces: RefCell::new(Vec::new()),
             database,
             system_names,
             named: RefCell::new(HashMap::new()),
@@ -173,18 +174,20 @@ impl SystemFont {
         self.images.borrow_mut().insert(src.to_string(), size);
     }
 
-    fn generic(&self, family: FontFamily, weight: u16) -> Rc<Fnt> {
+    fn generic(&self, family: FontFamily, weight: u16, italic: bool) -> Rc<Fnt> {
         let base = match family {
             FontFamily::Serif => 0,
-            FontFamily::Sans => 2,
-            FontFamily::Monospace => 4,
-            FontFamily::System => 6,
+            FontFamily::Sans => 4,
+            FontFamily::Monospace => 8,
+            FontFamily::System => 12,
         };
-        let idx = base + (weight >= 600) as usize;
+        let bold = (weight >= 600) as usize;
+        let idx = base + bold + 2 * italic as usize;
         self.fonts[idx]
             .as_ref()
+            .or(self.fonts[base + bold].as_ref())
             .or(self.fonts[base].as_ref())
-            .or(self.fonts[2].as_ref())
+            .or(self.fonts[4].as_ref())
             .or_else(|| self.fonts.iter().flatten().next())
             .expect("at least one font")
             .clone()
@@ -235,13 +238,13 @@ impl SystemFont {
                 if let Some(faces) = web.get(name) {
                     Self::web_entries(faces, font.weight, font.italic, &mut out);
                 } else if let Some(generic) = generic_index(name) {
-                    out.push(Entry { font: self.generic(generic, font.weight), range: none.clone() });
+                    out.push(Entry { font: self.generic(generic, font.weight, font.italic), range: none.clone() });
                 } else if let Some(f) = self.named_font(name, font.weight, font.italic) {
                     out.push(Entry { font: f, range: none.clone() });
                 }
             }
         }
-        out.push(Entry { font: self.generic(font.family, font.weight), range: none });
+        out.push(Entry { font: self.generic(font.family, font.weight, font.italic), range: none });
         let chain: Rc<[Entry]> = Rc::from(out);
         self.chains.borrow_mut().insert(key, chain.clone());
         chain
@@ -377,5 +380,99 @@ impl FontMetrics for SystemFont {
 
     fn image_size(&self, src: &str) -> Option<(f32, f32)> {
         self.images.borrow().get(src).copied()
+    }
+}
+
+fn face_id(faces: &RefCell<Vec<(Rc<Fnt>, u16)>>, font: &Rc<Fnt>, weight: u16) -> u32 {
+    let w = if font.variable { weight } else { 0 };
+    let mut list = faces.borrow_mut();
+    if let Some(i) = list.iter().position(|(f, fw)| Rc::ptr_eq(f, font) && *fw == w) {
+        return i as u32;
+    }
+    list.push((font.clone(), w));
+    (list.len() - 1) as u32
+}
+
+struct Outline<'p> {
+    path: &'p mut castilia::raster::path::Path,
+    s: f32,
+}
+
+impl ttf_parser::OutlineBuilder for Outline<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.path.move_to(castilia::raster::path::pt(x * self.s, -y * self.s));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.path.line_to(castilia::raster::path::pt(x * self.s, -y * self.s));
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.path.quad_to(castilia::raster::path::pt(x1 * self.s, -y1 * self.s), castilia::raster::path::pt(x * self.s, -y * self.s));
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.path.cubic_to(castilia::raster::path::pt(x1 * self.s, -y1 * self.s), castilia::raster::path::pt(x2 * self.s, -y2 * self.s), castilia::raster::path::pt(x * self.s, -y * self.s));
+    }
+    fn close(&mut self) {}
+}
+
+impl castilia::raster::GlyphSource for SystemFont {
+    fn shape(&self, text: &str, font: &Font, letter_spacing: f32) -> Vec<castilia::raster::Glyph> {
+        let chain = self.chain(font);
+        let size = font.size;
+        let instances: Vec<Option<Face<'static>>> = chain.iter().map(|e| e.font.variable.then(|| e.font.instance(font.weight, size))).collect();
+        let mut out = Vec::new();
+        let mut x = 0.0f32;
+        let mut previous: Option<(GlyphId, usize)> = None;
+        for character in text.chars() {
+            let Some(i) = chain.iter().position(|e| e.covers(character)) else {
+                if !character.is_control() {
+                    let cp = character as u32;
+                    x += match cp {
+                        0xFE00..=0xFE0F | 0x200B..=0x200D | 0x20E3 | 0x1F3FB..=0x1F3FF => 0.0,
+                        0x2E80..=0x9FFF | 0xAC00..=0xD7A3 | 0xFF00..=0xFF60 | 0x3000..=0x303F => size,
+                        0x2190..=0x2BFF | 0x1F000..=0x1FAFF | 0x2600..=0x27BF => size * 1.248,
+                        _ => size * 0.6,
+                    } + letter_spacing;
+                }
+                previous = None;
+                continue;
+            };
+            let f = &chain[i].font;
+            let face = instances[i].as_ref().unwrap_or(&f.face);
+            let Some(g) = face.glyph_index(character) else { continue };
+            let scale = size / f.upem;
+            if let Some((left, j)) = previous
+                && j == i
+            {
+                x += kern(face, left, g).unwrap_or(0) as f32 * scale;
+            }
+            let bold_face = f.variable || f.face.weight().to_number() >= 600;
+            let italic_face = f.face.is_italic() || f.face.is_oblique();
+            out.push(castilia::raster::Glyph {
+                face: face_id(&self.faces, f, font.weight),
+                id: g.0,
+                x,
+                synthetic_bold: font.weight >= 600 && !bold_face,
+                synthetic_italic: font.italic && !italic_face,
+            });
+            x += face.glyph_hor_advance(g).unwrap_or(0) as f32 * scale + letter_spacing;
+            previous = Some((g, i));
+        }
+        out
+    }
+
+    fn outline(&self, face: u32, glyph: u16, size: f32, path: &mut castilia::raster::path::Path) -> bool {
+        let Some((font, weight)) = self.faces.borrow().get(face as usize).cloned() else { return false };
+        let f = if font.variable { font.instance(weight, size) } else { font.face.clone() };
+        let mut b = Outline { path, s: size / font.upem };
+        f.outline_glyph(GlyphId(glyph), &mut b).is_some()
+    }
+
+    fn underline(&self, font: &Font) -> (f32, f32) {
+        let f = self.primary(font);
+        let s = font.size / f.upem;
+        match f.face.underline_metrics() {
+            Some(m) => (-(m.position as f32) * s, (m.thickness as f32 * s).max(1.0)),
+            None => (font.size * 0.11, (font.size / 14.0).max(1.0)),
+        }
     }
 }

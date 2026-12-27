@@ -891,8 +891,25 @@ fn setup_element(it: &mut Interp, p: &Obj) {
         list.retain(|&n| it.is_element(n));
         Ok(it.node_list(&list))
     });
-    it.def_method(p, "scrollIntoView", 0, |_, _| Ok(Value::Undefined));
-    for n in ["scrollTo", "scroll", "scrollBy", "requestFullscreen", "setPointerCapture", "releasePointerCapture", "scrollIntoViewIfNeeded"] {
+    it.def_method(p, "scrollIntoView", 0, |it, c| {
+        let id = this_el(it, c)?;
+        it.dom.scroll_into_view = Some(id);
+        it.dom.dirty = true;
+        Ok(Value::Undefined)
+    });
+    it.def_method(p, "scrollTo", 2, |it, c| {
+        let id = this_el(it, c)?;
+        super::window::scroll_call(it, c, Some(id), false)
+    });
+    it.def_method(p, "scroll", 2, |it, c| {
+        let id = this_el(it, c)?;
+        super::window::scroll_call(it, c, Some(id), false)
+    });
+    it.def_method(p, "scrollBy", 2, |it, c| {
+        let id = this_el(it, c)?;
+        super::window::scroll_call(it, c, Some(id), true)
+    });
+    for n in ["requestFullscreen", "setPointerCapture", "releasePointerCapture", "scrollIntoViewIfNeeded"] {
         it.def_method(p, n, 0, |_, _| Ok(Value::Undefined));
     }
     it.def_method(p, "checkVisibility", 0, |_, _| Ok(Value::Bool(true)));
@@ -941,9 +958,26 @@ fn setup_element(it: &mut Interp, p: &Obj) {
     for n in ["clientLeft", "clientTop"] {
         it.def_getter(p, n, |_, _| Ok(Value::Num(0.0)));
     }
-    for n in ["scrollTop", "scrollLeft"] {
-        it.def_accessor(p, n, |_, _| Ok(Value::Num(0.0)), |_, _| Ok(Value::Undefined));
-    }
+    it.def_accessor(p, "scrollTop", |it, c| {
+        let id = this_el(it, c)?;
+        Ok(Value::Num(element_scroll(it, id).1 as f64))
+    }, |it, c| {
+        let id = this_el(it, c)?;
+        let v = c.args.first().cloned().unwrap_or(Value::Undefined);
+        let n = it.to_number(&v)?;
+        let x = element_scroll(it, id).0 as f64;
+        set_element_scroll(it, id, x, n)
+    });
+    it.def_accessor(p, "scrollLeft", |it, c| {
+        let id = this_el(it, c)?;
+        Ok(Value::Num(element_scroll(it, id).0 as f64))
+    }, |it, c| {
+        let id = this_el(it, c)?;
+        let v = c.args.first().cloned().unwrap_or(Value::Undefined);
+        let n = it.to_number(&v)?;
+        let y = element_scroll(it, id).1 as f64;
+        set_element_scroll(it, id, n, y)
+    });
     it.def_getter(p, "offsetParent", |it, c| {
         let id = this_el(it, c)?;
         let p = it.dom()?.nodes[id].parent;
@@ -1638,4 +1672,21 @@ fn slot_assigned(it: &mut Interp, slot: NodeId) -> Res<Vec<NodeId>> {
         Some(host) => crate::shadow::assigned_nodes(d, host, &name),
         None => Vec::new(),
     })
+}
+
+fn element_scroll(it: &mut Interp, id: NodeId) -> (f32, f32) {
+    let root = it.doc().map(|d| d.root);
+    // document.scrollingElement (html) and body report the viewport offset
+    let is_root = it.doc().is_some_and(|d| d.nodes[id].tag() == Some("html") && d.nodes[id].parent == Some(d.root));
+    match it.doc() {
+        Some(d) if is_root => d.scroll.get(&root.unwrap()).copied().unwrap_or((0.0, 0.0)),
+        Some(d) => d.scroll.get(&id).copied().unwrap_or((0.0, 0.0)),
+        None => (0.0, 0.0),
+    }
+}
+
+fn set_element_scroll(it: &mut Interp, id: NodeId, x: f64, y: f64) -> Res<Value> {
+    let is_root = it.doc().is_some_and(|d| d.nodes[id].tag() == Some("html") && d.nodes[id].parent == Some(d.root));
+    super::window::scroll_apply(it, if is_root { None } else { Some(id) }, Some(x), Some(y), false);
+    Ok(Value::Undefined)
 }

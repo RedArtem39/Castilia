@@ -417,6 +417,98 @@ impl Page {
         Ok(Some(node))
     }
 
+    /// Dispatch one pointer/mouse event at `node` (no default actions except a click's).
+    /// Returns whether a listener called `preventDefault()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_event(&mut self, node: NodeId, ty: &str, x: f32, y: f32, button: u8, buttons: u8, detail: u32, mods: [bool; 4]) -> Result<bool, String> {
+        if !self.document.is_connected(node) {
+            return Ok(false);
+        }
+        self.sync_layout();
+        let (class, bubbles, cancelable) = event_class(ty);
+        let props = [
+            ("clientX", Prop::Num(x as f64)),
+            ("clientY", Prop::Num(y as f64)),
+            ("pageX", Prop::Num(x as f64)),
+            ("pageY", Prop::Num(y as f64)),
+            ("screenX", Prop::Num(x as f64)),
+            ("screenY", Prop::Num(y as f64)),
+            ("offsetX", Prop::Num(x as f64)),
+            ("offsetY", Prop::Num(y as f64)),
+            ("button", Prop::Num(button as f64)),
+            ("buttons", Prop::Num(buttons as f64)),
+            ("detail", Prop::Num(detail as f64)),
+            ("shiftKey", Prop::Bool(mods[0])),
+            ("ctrlKey", Prop::Bool(mods[1])),
+            ("altKey", Prop::Bool(mods[2])),
+            ("metaKey", Prop::Bool(mods[3])),
+            ("pointerId", Prop::Num(1.0)),
+            ("pointerType", Prop::Str("mouse")),
+            ("isPrimary", Prop::Bool(true)),
+        ];
+        self.runtime.dispatch_event(&mut self.document, node, ty, class, bubbles, cancelable, &props)?;
+        self.absorb_sheets();
+        Ok(self.runtime.last_event_prevented())
+    }
+
+    /// Dispatch a keyboard event at the focused element (or the body).
+    pub fn key_event(&mut self, ty: &str, key: &str, code: &str, mods: [bool; 4], repeat: bool) -> Result<bool, String> {
+        let target = self.runtime.focused().unwrap_or(self.document.body);
+        let kc = match key {
+            "Enter" => 13.0,
+            "Backspace" => 8.0,
+            "Tab" => 9.0,
+            "Escape" => 27.0,
+            " " => 32.0,
+            "PageUp" => 33.0,
+            "PageDown" => 34.0,
+            "End" => 35.0,
+            "Home" => 36.0,
+            "ArrowLeft" => 37.0,
+            "ArrowUp" => 38.0,
+            "ArrowRight" => 39.0,
+            "ArrowDown" => 40.0,
+            "Delete" => 46.0,
+            k if k.chars().count() == 1 => k.chars().next().unwrap().to_ascii_uppercase() as u32 as f64,
+            _ => 0.0,
+        };
+        let props = [("key", Prop::Str(key)), ("code", Prop::Str(code)), ("keyCode", Prop::Num(kc)), ("which", Prop::Num(kc)), ("shiftKey", Prop::Bool(mods[0])), ("ctrlKey", Prop::Bool(mods[1])), ("altKey", Prop::Bool(mods[2])), ("metaKey", Prop::Bool(mods[3])), ("repeat", Prop::Bool(repeat))];
+        self.sync_layout();
+        self.runtime.dispatch_event(&mut self.document, target, ty, "KeyboardEvent", true, true, &props)?;
+        Ok(self.runtime.last_event_prevented())
+    }
+
+    /// The default action of a key that was not cancelled (editing, Enter submits, Tab moves focus...).
+    pub fn key_default(&mut self, key: &str) {
+        let target = self.runtime.focused().unwrap_or(self.document.body);
+        self.runtime.key_default(&mut self.document, target, key);
+    }
+
+    /// Insert text at the focused editable element (fires `input`).
+    pub fn insert_text(&mut self, text: &str) {
+        if let Some(target) = self.runtime.focused() {
+            self.runtime.insert_text(&mut self.document, target, text);
+        }
+    }
+
+    /// Fire `scroll` at an element (or the document for `None`).
+    pub fn fire_scroll(&mut self, node: Option<NodeId>) {
+        let target = node.unwrap_or(self.document.root);
+        let _ = self.runtime.dispatch_event(&mut self.document, target, "scroll", "Event", node.is_none(), false, &[]);
+    }
+
+    pub fn set_scroll_limits(&mut self, limits: BTreeMap<NodeId, (f32, f32)>) {
+        self.runtime.set_scroll_limits(limits);
+    }
+
+    pub fn take_scrolled(&mut self) -> Vec<Option<NodeId>> {
+        self.runtime.take_scrolled()
+    }
+
+    pub fn take_scroll_into_view(&mut self) -> Option<NodeId> {
+        self.runtime.take_scroll_into_view()
+    }
+
     /// Currently focused element, if any.
     pub fn focused(&self) -> Option<NodeId> {
         self.runtime.focused()
@@ -541,6 +633,12 @@ impl Page {
     }
 
     pub fn render_viewport(&self, viewport: Viewport, fonts: &impl FontMetrics) -> DisplayList {
+        // selectors see the focus scripts set
+        let mut ui = self.document.ui.get();
+        if ui.focus != self.runtime.focused() {
+            ui.focus = self.runtime.focused();
+            self.document.ui.set(ui);
+        }
         let composed = crate::shadow::compose(&self.document);
         let (doc, extra) = match &composed {
             Some(c) => (&c.doc, c.css.as_str()),

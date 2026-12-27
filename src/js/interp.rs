@@ -376,7 +376,32 @@ impl Interp {
             return self.get_obj(&g, &key, &Value::Obj(g.clone()));
         }
         let n = self.interner.get(name).clone();
+        if let Some(el) = self.named_element(&n) {
+            return Ok(el);
+        }
         Err(self.error_ctl("ReferenceError", &format!("{n} is not defined")))
+    }
+
+    /// Window named access: an element whose `id` (or the `name` of a form, img, embed, object or
+    /// iframe) equals an otherwise undefined global name.
+    pub fn named_element(&mut self, name: &str) -> Option<Value> {
+        if name.is_empty() {
+            return None;
+        }
+        let doc = self.doc()?;
+        let mut found = None;
+        let mut stack = alloc::vec![doc.root];
+        while let Some(id) = stack.pop() {
+            let n = &doc.nodes[id];
+            if n.tag().is_some() && (n.attribute("id") == Some(name) || (matches!(n.tag(), Some("form" | "img" | "embed" | "object" | "iframe")) && n.attribute("name") == Some(name))) {
+                found = Some(id);
+                break;
+            }
+            for &c in n.children.iter().rev() {
+                stack.push(c);
+            }
+        }
+        found.map(|id| self.wrap(id))
     }
 
     pub fn lookup_typeof(&mut self, name: Name, env: &Env) -> Res {
@@ -402,7 +427,8 @@ impl Interp {
         if self.has_property(&g, &key)? {
             return self.get_obj(&g, &key, &Value::Obj(g.clone()));
         }
-        Ok(Value::Undefined)
+        let n = self.interner.get(name).clone();
+        Ok(self.named_element(&n).unwrap_or(Value::Undefined))
     }
 
     pub fn assign_var(&mut self, name: Name, v: Value, env: &Env) -> Res<()> {

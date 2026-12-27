@@ -262,6 +262,32 @@ pub struct DisplayList {
     pub hit_regions: Vec<HitRegion>,
     /// Content-box sizes of query containers (`container-type`), for `@container` evaluation.
     pub container_sizes: Vec<(NodeId, f32, f32)>,
+    /// Boxes that clip their overflow and can be scrolled, in paint order.
+    pub scrollers: Vec<Scroller>,
+    /// Computed `cursor` of hit-testable nodes that set one (index into `css::CURSORS`).
+    pub cursors: alloc::collections::BTreeMap<NodeId, u8>,
+}
+
+/// A scroll container found by layout (page coordinates, before transforms).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scroller {
+    pub node: NodeId,
+    /// Border box.
+    pub rect: Rect,
+    /// Padding box (the scrollport).
+    pub port: Rect,
+    /// Size of the scrollable content (`scrollWidth`, `scrollHeight`).
+    pub content_width: f32,
+    pub content_height: f32,
+    /// `overflow` is `auto`/`scroll` on that axis (users can scroll; `hidden` only scripts).
+    pub user_x: bool,
+    pub user_y: bool,
+}
+
+impl Scroller {
+    pub fn max_scroll(&self) -> (f32, f32) {
+        ((self.content_width - self.port.width).max(0.0), (self.content_height - self.port.height).max(0.0))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -793,7 +819,7 @@ impl<'a> Ctx<'a> {
         // the scrollable height also covers content overflowing the root box
         // (`html { height: 100% }` with a long body), except what clips cut off
         let height = out.h.max(content_bottom(&commands));
-        DisplayList { width: vw, height: math::ceil32(height.max(0.0)), background, commands, hit_regions: hits, container_sizes: core::mem::take(&mut self.containers) }
+        DisplayList { width: vw, height: math::ceil32(height.max(0.0)), background, commands, hit_regions: hits, container_sizes: core::mem::take(&mut self.containers), scrollers: Vec::new(), cursors: alloc::collections::BTreeMap::new() }
     }
 
     /// Lay out pending absolutely positioned boxes inside the containing block `cb`
@@ -811,7 +837,8 @@ impl<'a> Ctx<'a> {
                     out.abs.push(p);
                     continue;
                 }
-                let cbr = if p.fixed { Rect { x: 0.0, y: 0.0, width: self.vp.width, height: self.vp.height } } else { cb };
+                let (vsx, vsy) = self.doc.scroll.get(&self.doc.root).copied().unwrap_or((0.0, 0.0));
+                let cbr = if p.fixed { Rect { x: vsx, y: vsy, width: self.vp.width, height: self.vp.height } } else { cb };
                 let (child, (x, y)) = self.layout_abs(p.bx, cbr, p.x, p.y);
                 out.absorb(child, x, y);
             }
@@ -1165,6 +1192,9 @@ impl<'a> Ctx<'a> {
         }
         let mut abs = core::mem::take(&mut content.abs);
         let content_layers = core::mem::take(&mut content.layers);
+        // a scrolled container moves its content (scroll offsets live in the document)
+        let (sx, sy) = if clip { self.doc.scroll.get(&bx.id).copied().unwrap_or((0.0, 0.0)) } else { (0.0, 0.0) };
+        let (origin_x, origin_y) = (origin_x - sx, origin_y - sy);
         out.paint.append(content.paint, origin_x, origin_y);
         for (z, mut p) in content_layers {
             p.translate(origin_x, origin_y);
