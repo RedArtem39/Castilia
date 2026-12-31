@@ -224,6 +224,17 @@ impl State<'_> {
     fn clip(&self) -> &Clip {
         self.clips.last().unwrap()
     }
+    /// Whether a box in user space (grown by `pad`) can touch the clip; always true under
+    /// transforms other than translation.
+    fn visible(&self, x: f32, y: f32, w: f32, h: f32, pad: f32) -> bool {
+        if !self.m.is_translate() {
+            return true;
+        }
+        let b = &self.clip().bounds;
+        let (x0, y0) = (x + self.m.0[4] - pad, y + self.m.0[5] - pad);
+        let (x1, y1) = (x0 + w + 2.0 * pad, y0 + h + 2.0 * pad);
+        x1 >= b.x0 as f32 && y1 >= b.y0 as f32 && x0 <= b.x1 as f32 && y0 <= b.y1 as f32
+    }
     /// Composite a solid color through `mask` (device space) and the current clip.
     fn blend_mask(&mut self, mask: &Mask, color: u32) {
         let c = premul(color);
@@ -319,6 +330,16 @@ impl<'a> Painter<'a> {
     }
 
     fn command(&mut self, st: &mut State, cmd: &Command) {
+        // skip what cannot reach the clip (most of a long page)
+        let seen = match cmd {
+            Command::FillRect { rect, .. } | Command::Border { rect, .. } | Command::Image { rect, .. } | Command::Gradient { rect, .. } => st.visible(rect.x, rect.y, rect.width, rect.height, 2.0),
+            Command::Shadow { rect, dx, dy, blur, spread, .. } => st.visible(rect.x + dx, rect.y + dy, rect.width, rect.height, blur * 3.0 + spread.abs() + 2.0),
+            Command::Text { x, y, size, width, blur, text, .. } => st.visible(*x, *y, width.max(*size * text.chars().count() as f32), *size * 2.0, size + blur * 3.0 + 2.0),
+            _ => true,
+        };
+        if !seen {
+            return;
+        }
         match cmd {
             Command::FillRect { rect, color, radius } => {
                 let r = snap(rect);
@@ -372,6 +393,7 @@ impl<'a> Painter<'a> {
                 st.clips.push(next);
                 st.frames.push(Frame::Clip);
             }
+            Command::Group { .. } | Command::EndGroup => {}
             Command::PopClip => {
                 if matches!(st.frames.last(), Some(Frame::Clip)) {
                     st.frames.pop();

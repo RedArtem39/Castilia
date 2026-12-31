@@ -594,6 +594,15 @@ impl Page {
         sheet
     }
 
+    /// Whether the document's styles mention `needle` (such as `:hover`): user-interface state
+    /// that no selector looks at needs no new layout.
+    pub fn styles_mention(&self, needle: &str) -> bool {
+        let _ = self.stylesheet_with("");
+        self.sheet_cache.borrow().as_ref().is_none_or(|(text, _)| text.contains(needle))
+            || self.document.adopted_css.values().any(|t| t.contains(needle))
+            || crate::shadow::compose(&self.document).is_some()
+    }
+
     /// `@font-face` rules of the current document styles.
     pub fn font_faces(&self) -> Vec<crate::css::FontFace> {
         self.stylesheet_with("").font_faces.clone()
@@ -630,6 +639,12 @@ impl Page {
     /// Render with the given viewport width and a 768px tall viewport.
     pub fn render(&self, viewport_width: f32, fonts: &impl FontMetrics) -> DisplayList {
         self.render_viewport(Viewport::new(viewport_width, 768.0), fonts)
+    }
+
+    /// Geometry scripts read (`getBoundingClientRect`...) from a display list that moved
+    /// without a new layout (scrolling).
+    pub fn refresh_rects(&self, list: &DisplayList) {
+        *self.layout_rects.borrow_mut() = Some(Runtime::rects_from_hits(&self.document, &list.hit_regions));
     }
 
     pub fn render_viewport(&self, viewport: Viewport, fonts: &impl FontMetrics) -> DisplayList {

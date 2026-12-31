@@ -332,7 +332,7 @@ impl<F: Fetcher + 'static, T: FontMetrics + GlyphSource> View<F, T> {
             delegate: Rc::new(RefCell::new(delegate)),
             config: crate::config::EngineConfig::default(),
             page: None,
-            display: DisplayList { width, height: 0.0, background: 0, commands: Vec::new(), hit_regions: Vec::new(), container_sizes: Vec::new(), scrollers: Vec::new(), cursors: BTreeMap::new() },
+            display: DisplayList { width, height: 0.0, background: 0, commands: Vec::new(), hit_regions: Vec::new(), container_sizes: Vec::new(), scrollers: Vec::new(), cursors: BTreeMap::new(), groups: Vec::new(), scroll_pos: (0.0, 0.0) },
             url: String::new(),
             title: String::new(),
             history: Vec::new(),
@@ -594,7 +594,11 @@ impl<F: Fetcher + 'static, T: FontMetrics + GlyphSource> View<F, T> {
         }
         let scrolled = self.page.as_mut().map(|p| p.take_scrolled()).unwrap_or_default();
         if !scrolled.is_empty() {
-            self.relayout();
+            if scrolled.iter().all(Option::is_none) && !self.needs_layout {
+                self.rescroll();
+            } else {
+                self.relayout();
+            }
             for s in scrolled {
                 if let Some(p) = self.page.as_mut() {
                     p.fire_scroll(s);
@@ -744,8 +748,24 @@ impl<F: Fetcher + 'static, T: FontMetrics + GlyphSource> View<F, T> {
         }
         page.document.scroll.insert(key, next);
         page.fire_scroll(node);
-        self.relayout();
+        if node.is_none() && !self.needs_layout {
+            self.rescroll();
+        } else {
+            self.relayout();
+        }
         true
+    }
+
+    /// The viewport scrolled: move fixed and sticky content instead of laying out again.
+    fn rescroll(&mut self) {
+        let s = self.scroll();
+        if self.display.rescroll(s, self.width, self.height)
+            && let Some(page) = self.page.as_ref()
+        {
+            page.refresh_rects(&self.display);
+        }
+        self.needs_paint = true;
+        self.delegate.borrow_mut().invalidate();
     }
 
     /// Scroll so that `node`'s box is visible (its scroll containers first, then the viewport).
@@ -814,7 +834,14 @@ impl<F: Fetcher + 'static, T: FontMetrics + GlyphSource> View<F, T> {
         f(&mut ui);
         if ui != before {
             page.document.ui.set(ui);
-            self.needs_layout = true;
+            // pointer state no selector looks at changes nothing on screen
+            let only = |a: crate::dom::UiState, b: crate::dom::UiState| crate::dom::UiState { hover: None, active: None, ..a } == crate::dom::UiState { hover: None, active: None, ..b };
+            let quiet = only(ui, before)
+                && (ui.hover == before.hover || !page.styles_mention(":hover"))
+                && (ui.active == before.active || !page.styles_mention(":active"));
+            if !quiet {
+                self.needs_layout = true;
+            }
         }
     }
 
@@ -1196,6 +1223,16 @@ impl<F: Fetcher + 'static, T: FontMetrics + GlyphSource> View<F, T> {
         let mut best: Option<(f32, TextPos)> = None;
         for i in 0..self.display.commands.len() {
             let Some((text, x, y, font, ls)) = self.text_cmd(i) else { continue };
+            // cheap rejection before measuring anything
+            if let Command::Text { width, size, .. } = &self.display.commands[i] {
+                let far_y = py < y - 1.0 || py >= y + size * 2.5;
+                if !nearest && (far_y || px < x - 1.0 || px > x + width.max(*size * text.chars().count() as f32) + 1.0) {
+                    continue;
+                }
+                if nearest && far_y && best.is_some_and(|(d, _)| d < 1e6 + (py - y).abs()) {
+                    continue;
+                }
+            }
             let lh = self.fonts.line_height_font(&font);
             let n = text.chars().count();
             let w = self.prefix_width(text, &font, ls, n);

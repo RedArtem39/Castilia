@@ -152,12 +152,57 @@ pub trait FontMetrics {
     }
 }
 
+/// Offset of a viewport-sticky box for the scrollport `area`.
+fn sticky_shift(g: &ScrollGroup, area: Rect) -> (f32, f32) {
+    let (r, cb) = (g.natural, g.cb);
+    let [top, right, bottom, left] = g.insets;
+    let (mut dx, mut dy) = (0.0f32, 0.0f32);
+    if let Some(t) = top {
+        if r.y < area.y + t {
+            dy = (area.y + t - r.y).min((cb.y + cb.height - r.y - r.height).max(0.0));
+        }
+    } else if let Some(b) = bottom {
+        let limit = area.y + area.height - b;
+        if r.y + r.height > limit {
+            dy = -((r.y + r.height - limit).min((r.y - cb.y).max(0.0)));
+        }
+    }
+    if let Some(l) = left {
+        if r.x < area.x + l {
+            dx = (area.x + l - r.x).min((cb.x + cb.width - r.x - r.width).max(0.0));
+        }
+    } else if let Some(rr) = right {
+        let limit = area.x + area.width - rr;
+        if r.x + r.width > limit {
+            dx = -((r.x + r.width - limit).min((r.x - cb.x).max(0.0)));
+        }
+    }
+    (dx, dy)
+}
+
 /// Lowest painted edge, honouring clip rectangles (transformed content is ignored).
 fn content_bottom(commands: &[Command]) -> f32 {
     let mut clips: Vec<f32> = Vec::new();
     let mut transforms = 0usize;
     let mut bottom = 0.0f32;
+    let mut groups: Vec<bool> = Vec::new();
+    let mut fixed = 0usize;
     for c in commands {
+        match c {
+            Command::Group { fixed: f, .. } => {
+                groups.push(*f);
+                fixed += *f as usize;
+                continue;
+            }
+            Command::EndGroup => {
+                if groups.pop() == Some(true) {
+                    fixed -= 1;
+                }
+                continue;
+            }
+            _ if fixed > 0 => continue,
+            _ => {}
+        }
         let b = match c {
             Command::FillRect { rect, .. } | Command::Border { rect, .. } | Command::Image { rect, .. } | Command::Gradient { rect, .. } => rect.y + rect.height,
             Command::Text { y, size, .. } => y + size * 1.2,
@@ -300,6 +345,13 @@ pub enum Command {
         radius: f32,
     },
     PopClip,
+    /// Start of content that moves with the viewport scroll after layout (`position: fixed`
+    /// and viewport-`sticky` boxes); see [`DisplayList::rescroll`]. Painters ignore it.
+    Group {
+        id: u32,
+        fixed: bool,
+    },
+    EndGroup,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -316,6 +368,10 @@ pub struct DisplayList {
     pub scrollers: Vec<Scroller>,
     /// Computed `cursor` of hit-testable nodes that set one (index into `css::CURSORS`).
     pub cursors: alloc::collections::BTreeMap<NodeId, u8>,
+    /// Fixed and viewport-sticky content, moved by [`DisplayList::rescroll`].
+    pub groups: Vec<ScrollGroup>,
+    /// Viewport scroll offset the commands are positioned for.
+    pub scroll_pos: (f32, f32),
 }
 
 /// A scroll container found by layout (page coordinates, before transforms).
@@ -344,9 +400,82 @@ impl Scroller {
 pub struct HitRegion {
     pub rect: Rect,
     pub node: NodeId,
+    /// Scroll group (`Command::Group` id) the region moves with, 0 for none.
+    pub group: u32,
+}
+
+/// Content whose position depends on the viewport scroll offset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollGroup {
+    pub id: u32,
+    pub node: NodeId,
+    /// `position: fixed` (moves with the scroll) or viewport-`sticky` (clamped).
+    pub fixed: bool,
+    /// Offset applied so far.
+    pub offset: (f32, f32),
+    /// Sticky: border box when not stuck, the containing block, and resolved insets
+    /// (top, right, bottom, left).
+    pub natural: Rect,
+    pub cb: Rect,
+    pub insets: [Option<f32>; 4],
 }
 
 impl DisplayList {
+    /// Move fixed and viewport-sticky content to where it belongs at viewport scroll `scroll`
+    /// (viewport `vw` x `vh`) without laying out again. Returns whether anything moved.
+    pub fn rescroll(&mut self, scroll: (f32, f32), vw: f32, vh: f32) -> bool {
+        let (ox, oy) = self.scroll_pos;
+        self.scroll_pos = scroll;
+        if self.groups.is_empty() {
+            return false;
+        }
+        let mut delta: alloc::collections::BTreeMap<u32, (f32, f32)> = alloc::collections::BTreeMap::new();
+        for g in self.groups.iter_mut() {
+            let want = if g.fixed {
+                (g.offset.0 + scroll.0 - ox, g.offset.1 + scroll.1 - oy)
+            } else {
+                sticky_shift(g, Rect { x: scroll.0, y: scroll.1, width: vw, height: vh })
+            };
+            let d = (want.0 - g.offset.0, want.1 - g.offset.1);
+            g.offset = want;
+            if d != (0.0, 0.0) {
+                delta.insert(g.id, d);
+            }
+        }
+        if delta.is_empty() {
+            return false;
+        }
+        let mut stack: Vec<(f32, f32)> = Vec::new();
+        let (mut tx, mut ty) = (0.0f32, 0.0f32);
+        for c in self.commands.iter_mut() {
+            match c {
+                Command::Group { id, .. } => {
+                    let d = delta.get(id).copied().unwrap_or((0.0, 0.0));
+                    stack.push(d);
+                    tx += d.0;
+                    ty += d.1;
+                }
+                Command::EndGroup => {
+                    if let Some(d) = stack.pop() {
+                        tx -= d.0;
+                        ty -= d.1;
+                    }
+                }
+                _ if tx != 0.0 || ty != 0.0 => translate_cmd(c, tx, ty),
+                _ => {}
+            }
+        }
+        for h in self.hit_regions.iter_mut() {
+            if h.group != 0
+                && let Some(d) = delta.get(&h.group)
+            {
+                h.rect.x += d.0;
+                h.rect.y += d.1;
+            }
+        }
+        true
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         self.hit_regions.iter().rev().find(|r| r.rect.contains(x, y)).map(|r| r.node)
     }
@@ -399,7 +528,7 @@ fn translate_cmd(c: &mut Command, dx: f32, dy: f32) {
             m[4] += dx - (m[0] * dx + m[2] * dy);
             m[5] += dy - (m[1] * dx + m[3] * dy);
         }
-        Command::PopClip | Command::PopTransform => {}
+        Command::PopClip | Command::PopTransform | Command::Group { .. } | Command::EndGroup => {}
     }
 }
 
@@ -521,6 +650,8 @@ pub(crate) struct Out {
     /// content painted later in tree order) but is not a stacking context for its descendants.
     pub z_auto: bool,
     pub float_bottom: f32,
+    /// Scroll group this box's content forms (fixed / viewport-sticky), 0 for none.
+    pub group: u32,
 }
 
 impl Out {
@@ -545,6 +676,15 @@ impl Out {
                 }
             }
             p.translate(dx, dy);
+            if child.group != 0 {
+                p.cmds.insert(0, Command::Group { id: child.group, fixed: child.group & 1 == 1 });
+                p.cmds.push(Command::EndGroup);
+                for h in p.hits.iter_mut() {
+                    if h.group == 0 {
+                        h.group = child.group;
+                    }
+                }
+            }
             self.layers.push((z, p));
         } else if child.z_auto {
             paint.translate(dx, dy);
@@ -653,6 +793,8 @@ pub(crate) struct Ctx<'a> {
     pub fieldset_gap: Option<(f32, f32, f32)>,
     /// Offsets of `position: sticky` boxes computed from a previous layout pass.
     pub sticky: Option<&'a alloc::collections::BTreeMap<NodeId, (f32, f32)>>,
+    /// Scroll groups handed out so far.
+    pub groups: Vec<ScrollGroup>,
 }
 
 pub(crate) const MAX_DEPTH: usize = 90;
@@ -702,6 +844,7 @@ pub fn layout_sticky(doc: &Document, styles: &Styles, viewport: Viewport, fonts:
         cell_border_skip: None,
         containers: Vec::new(),
         fieldset_gap: None,
+        groups: Vec::new(),
     };
     ctx.layout_document()
 }
@@ -714,6 +857,29 @@ pub(crate) fn text_of(doc: &Document, id: NodeId) -> Option<&str> {
 }
 
 impl<'a> Ctx<'a> {
+    /// A new scroll group; odd ids are fixed, even ids sticky.
+    fn new_group(&mut self, node: NodeId, fixed: bool) -> u32 {
+        let id = (self.groups.len() as u32 + 1) * 2 + fixed as u32;
+        self.groups.push(ScrollGroup { id, node, fixed, offset: (0.0, 0.0), natural: Rect::default(), cb: Rect::default(), insets: [None; 4] });
+        id
+    }
+
+    /// No ancestor below `body` clips overflow: the box sticks to the viewport.
+    fn viewport_sticky(&self, id: NodeId) -> bool {
+        let mut cur = self.doc.nodes[id].parent;
+        while let Some(p) = cur {
+            if p == self.doc.body || self.doc.nodes[p].tag() == Some("html") || p == self.doc.root {
+                return true;
+            }
+            let s = self.st.get(p);
+            if s.overflow_x.clips() || s.overflow_y.clips() {
+                return false;
+            }
+            cur = self.doc.nodes[p].parent;
+        }
+        true
+    }
+
     pub fn style(&self, bx: Bx) -> &'a Style {
         let st: &'a Styles = self.st;
         match bx.pseudo {
@@ -887,7 +1053,8 @@ impl<'a> Ctx<'a> {
         // the scrollable height also covers content overflowing the root box
         // (`html { height: 100% }` with a long body), except what clips cut off
         let height = out.h.max(content_bottom(&commands));
-        DisplayList { width: vw, height: math::ceil32(height.max(0.0)), background, commands, hit_regions: hits, container_sizes: core::mem::take(&mut self.containers), scrollers: Vec::new(), cursors: alloc::collections::BTreeMap::new() }
+        let scroll_pos = doc.scroll.get(&doc.root).copied().unwrap_or((0.0, 0.0));
+        DisplayList { width: vw, height: math::ceil32(height.max(0.0)), background, commands, hit_regions: hits, container_sizes: core::mem::take(&mut self.containers), scrollers: Vec::new(), cursors: alloc::collections::BTreeMap::new(), groups: core::mem::take(&mut self.groups), scroll_pos }
     }
 
     /// Lay out pending absolutely positioned boxes inside the containing block `cb`
@@ -907,7 +1074,14 @@ impl<'a> Ctx<'a> {
                 }
                 let (vsx, vsy) = self.doc.scroll.get(&self.doc.root).copied().unwrap_or((0.0, 0.0));
                 let cbr = if p.fixed { Rect { x: vsx, y: vsy, width: self.vp.width, height: self.vp.height } } else { cb };
-                let (child, (x, y)) = self.layout_abs(p.bx, cbr, p.x, p.y);
+                let (mut child, (x, y)) = self.layout_abs(p.bx, cbr, p.x, p.y);
+                if p.fixed && p.bx.pseudo == 0 {
+                    // fixed boxes are stacking contexts; their content moves with the scroll
+                    if child.z.is_none() {
+                        child.z = Some(0);
+                    }
+                    child.group = self.new_group(p.bx.id, true);
+                }
                 out.absorb(child, x, y);
             }
             if keep_fixed {
@@ -1245,7 +1419,7 @@ impl<'a> Ctx<'a> {
             out.paint.cmds.push(Command::PushClip { rect: clip_rect, radius: clip_radius });
         }
         if s.pointer_events {
-            out.paint.hits.push(HitRegion { rect, node: bx.id });
+            out.paint.hits.push(HitRegion { rect, node: bx.id, group: 0 });
         }
         if let Some((lo, _)) = legend {
             let mut tmp = Out::default();
@@ -1361,7 +1535,14 @@ impl<'a> Ctx<'a> {
             out.z_auto = true;
         }
         let mut shift = (0.0, 0.0);
-        if s.position == Position::Sticky
+        if s.position == Position::Sticky && bx.pseudo == 0 && !is_root && self.viewport_sticky(bx.id) {
+            // stuck against the viewport: positioned after layout, at every scroll offset
+            if out.z.is_none() {
+                out.z = Some(0);
+                out.z_auto = false;
+            }
+            out.group = self.new_group(bx.id, false);
+        } else if s.position == Position::Sticky
             && bx.pseudo == 0
             && let Some(o) = self.sticky.and_then(|m| m.get(&bx.id))
         {
@@ -1833,6 +2014,38 @@ impl<'a> Ctx<'a> {
 /// Where `position: sticky` boxes stick, given a layout without sticky offsets: each box moves to
 /// stay `top`/`bottom`/`left`/`right` inside its nearest scrollport (the viewport or an overflow
 /// container) without leaving its containing block.
+/// Fill in what viewport-sticky groups need to be placed at any scroll offset (from the
+/// unshifted layout), then place everything for the current scroll offset.
+pub fn init_scroll_groups(doc: &Document, styles: &Styles, viewport: Viewport, list: &mut DisplayList) {
+    if list.groups.is_empty() {
+        return;
+    }
+    let first = |list: &DisplayList, node: NodeId| list.hit_regions.iter().find(|h| h.node == node).map(|h| h.rect);
+    for i in 0..list.groups.len() {
+        let g = list.groups[i];
+        if g.fixed {
+            continue;
+        }
+        let Some(r) = list.hit_regions.iter().find(|h| h.node == g.node && h.group == g.id).map(|h| h.rect) else { continue };
+        let s = styles.get(g.node);
+        let mut cb = Rect { x: -1e9, y: -1e9, width: 2e9, height: 2e9 };
+        if let Some(parent) = doc.nodes[g.node].parent
+            && let Some(pr) = first(list, parent)
+        {
+            let ps = styles.get(parent);
+            let bw = |i: usize| if ps.border_style[i].visible() { ps.border_width[i] } else { 0.0 };
+            let pad = |i: usize| ps.padding[i].resolve(pr.width).unwrap_or(0.0);
+            cb = Rect { x: pr.x + bw(3) + pad(3), y: pr.y + bw(0) + pad(0), width: (pr.width - bw(1) - bw(3) - pad(1) - pad(3)).max(0.0), height: (pr.height - bw(0) - bw(2) - pad(0) - pad(2)).max(0.0) };
+        }
+        let g = &mut list.groups[i];
+        g.natural = r;
+        g.cb = cb;
+        g.insets = [s.top.resolve(viewport.height), s.right.resolve(viewport.width), s.bottom.resolve(viewport.height), s.left.resolve(viewport.width)];
+    }
+    let sp = list.scroll_pos;
+    list.rescroll(sp, viewport.width, viewport.height);
+}
+
 pub fn sticky_offsets(doc: &Document, styles: &Styles, viewport: Viewport, list: &DisplayList) -> alloc::collections::BTreeMap<NodeId, (f32, f32)> {
     let mut out = alloc::collections::BTreeMap::new();
     let mut boxes: alloc::collections::BTreeMap<NodeId, Rect> = alloc::collections::BTreeMap::new();
@@ -1841,7 +2054,7 @@ pub fn sticky_offsets(doc: &Document, styles: &Styles, viewport: Viewport, list:
     }
     let (sx, sy) = doc.scroll.get(&doc.root).copied().unwrap_or((0.0, 0.0));
     for (&id, &r) in &boxes {
-        if id >= doc.nodes.len() || styles.get(id).position != Position::Sticky {
+        if id >= doc.nodes.len() || styles.get(id).position != Position::Sticky || list.groups.iter().any(|g| g.node == id) {
             continue;
         }
         let s = styles.get(id);

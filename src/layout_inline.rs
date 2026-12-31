@@ -1234,7 +1234,7 @@ impl<'a> Ctx<'a> {
                 blur: 0.0,
             });
             if s.pointer_events {
-                text_hits.push(HitRegion { rect: Rect { x: t.x, y, width: t.w, height: ch }, node: hit_node });
+                text_hits.push(HitRegion { rect: Rect { x: t.x, y, width: t.w, height: ch }, node: hit_node, group: 0 });
             }
         }
         run.paint.hits.extend(text_hits);

@@ -124,13 +124,16 @@ pub(crate) fn render_document(document: &Document, sheet: &css::StyleSheet, view
 /// Lay out again with sticky offsets when the page has stuck boxes.
 fn with_sticky(document: &Document, styles: &css::Styles, viewport: Viewport, fonts: &dyn FontMetrics, list: DisplayList) -> DisplayList {
     let offsets = layout::sticky_offsets(document, styles, viewport, &list);
-    if offsets.is_empty() {
-        return list;
-    }
-    let mut second = layout::layout_sticky(document, styles, viewport, fonts, Some(&offsets));
-    second.scrollers = list.scrollers;
-    second.cursors = list.cursors;
-    second
+    let mut list = if offsets.is_empty() {
+        list
+    } else {
+        let mut second = layout::layout_sticky(document, styles, viewport, fonts, Some(&offsets));
+        second.scrollers = list.scrollers;
+        second.cursors = list.cursors;
+        second
+    };
+    layout::init_scroll_groups(document, styles, viewport, &mut list);
+    list
 }
 
 /// Record the scroll containers of a laid-out page with the size of their content, measured from

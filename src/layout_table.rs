@@ -425,7 +425,7 @@ impl<'a> Ctx<'a> {
                 let rect = Rect { x: 0.0, y: top_h + st.rows[first].y - vs.min(0.0), width: table_w, height: st.rows[last].y + st.rows[last].height - st.rows[first].y };
                 let mut p = Paint::default();
                 self.paint_decorations(&mut p, gs, rect, false, [false; 4]);
-                p.hits.push(HitRegion { rect, node: g.id });
+                p.hits.push(HitRegion { rect, node: g.id, group: 0 });
                 result.paint.append(p, 0.0, 0.0);
             }
             if let (Some(rb), Some(rs)) = (st.rows[ri].bx, st.rows[ri].s) {
@@ -434,7 +434,7 @@ impl<'a> Ctx<'a> {
                 if rs.visibility_visible {
                     self.paint_decorations(&mut p, rs, rect, false, [false; 4]);
                 }
-                p.hits.push(HitRegion { rect, node: rb.id });
+                p.hits.push(HitRegion { rect, node: rb.id, group: 0 });
                 result.paint.append(p, 0.0, 0.0);
             }
         }
