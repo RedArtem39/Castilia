@@ -1105,7 +1105,8 @@ pub const CE_PRELUDE: &str = r#"
     Object.defineProperty(DP, 'implementation', { configurable: true, enumerable: true, get() {
       let o = cache.get(this); if (o) return o;
       o = implDesc.get.call(this);
-      Object.defineProperty(o, 'createDocument', { configurable: true, writable: true, value: (ns, qname, doctype) => {
+      Object.defineProperty(o, 'createDocument', { configurable: true, writable: true, value: function createDocument(ns, qname, doctype) {
+        if (arguments.length < 2) throw new TypeError("Failed to execute 'createDocument': 2 arguments required");
         const d = G.__emptyDocument();
         if (doctype) d.appendChild(doctype);
         if (qname !== null && qname !== undefined && String(qname) !== '') d.appendChild(d.createElementNS(ns, String(qname)));
