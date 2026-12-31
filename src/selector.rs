@@ -95,6 +95,8 @@ pub struct Compound {
     pub classes: Vec<String>,
     pub attrs: Vec<AttrSel>,
     pub pseudos: Vec<Pseudo>,
+    /// An explicit `*` (a featureless host matches no type selector, not even the universal one).
+    pub universal: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -320,6 +322,7 @@ fn parse_compound(p: &mut Parser) -> Option<(Compound, Option<PseudoElement>, u3
     let mut any = false;
     // type selector or universal (namespaces ignored)
     if p.eat('*') {
+        c.universal = true;
         any = true;
     } else if p.peek().is_some_and(|ch| is_ident_start(ch) || ch == '\\') {
         let name = p.ident()?;
@@ -812,6 +815,28 @@ fn sel_parent(doc: &Document, node: NodeId, ctx: Ctx) -> Option<NodeId> {
     Some(p)
 }
 
+/// Whether `anc` is a flat-tree inclusive ancestor of `node` (slotted nodes climb through
+/// their assigned slots, shadow roots through their hosts).
+fn flat_tree_contains(doc: &Document, anc: NodeId, mut node: NodeId) -> bool {
+    for _ in 0..4096 {
+        if node == anc {
+            return true;
+        }
+        if let Some(slot) = crate::shadow::find_slot(doc, node) {
+            node = slot;
+            continue;
+        }
+        match doc.nodes[node].parent {
+            Some(p) => node = p,
+            None => match doc.shadow_host.get(&node) {
+                Some(&h) => node = h,
+                None => return false,
+            },
+        }
+    }
+    false
+}
+
 fn pseudo_matches(doc: &Document, node: NodeId, pseudo: &Pseudo, ctx: Ctx) -> bool {
     let n = &doc.nodes[node];
     match pseudo {
@@ -839,7 +864,7 @@ fn pseudo_matches(doc: &Document, node: NodeId, pseudo: &Pseudo, ctx: Ctx) -> bo
         Pseudo::Active => doc.ui.get().active.is_some_and(|h| doc.is_inclusive_ancestor(node, h)),
         Pseudo::Focus => doc.ui.get().focus.is_some_and(|f| f == node || (doc.shadow_roots.contains_key(&node) && shadow_including_contains(doc, node, f))),
         Pseudo::FocusVisible => doc.ui.get().focus == Some(node) && doc.ui.get().focus_visible,
-        Pseudo::FocusWithin => doc.ui.get().focus.is_some_and(|f| shadow_including_contains(doc, node, f)),
+        Pseudo::FocusWithin => doc.ui.get().focus.is_some_and(|f| shadow_including_contains(doc, node, f) || flat_tree_contains(doc, node, f)),
         Pseudo::Target => doc.ui.get().target == Some(node),
         Pseudo::PlaceholderShown => {
             matches!(n.tag(), Some("input" | "textarea"))
@@ -875,7 +900,11 @@ fn pseudo_matches(doc: &Document, node: NodeId, pseudo: &Pseudo, ctx: Ctx) -> bo
         }
         Pseudo::Not(list) => !list.iter().any(|c| matches_complex_in(doc, node, c, ctx)),
         Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|c| matches_complex_in(doc, node, c, ctx)),
-        Pseudo::Has(rels) => rels.iter().any(|(comb, complex)| has_match(doc, node, *comb, complex)),
+        Pseudo::Has(rels) => {
+            // `:host:has(...)` looks into the host's shadow tree
+            let scope = if ctx.host == Some(node) { doc.shadow_roots.get(&node).copied().unwrap_or(node) } else { node };
+            rels.iter().any(|(comb, complex)| has_match(doc, scope, *comb, complex))
+        }
         Pseudo::Empty => n.children.iter().all(|&c| match &doc.nodes[c].kind {
             NodeKind::Text(t) => t.is_empty(),
             _ => false,
@@ -980,7 +1009,7 @@ fn is_host_pseudo(p: &Pseudo) -> bool {
 pub fn matches_compound_in(doc: &Document, node: NodeId, c: &Compound, ctx: Ctx) -> bool {
     if ctx.host == Some(node) {
         // the featureless host: only :host, :host(), :host-context() (also inside :is/:where/:not)
-        if c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty() || c.tag.is_some() || c.pseudos.is_empty() {
+        if c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty() || c.tag.is_some() || c.universal || c.pseudos.is_empty() {
             return false;
         }
         if !c.pseudos.iter().any(is_host_pseudo) && !c.pseudos.iter().all(|p| matches!(p, Pseudo::Not(_))) {
