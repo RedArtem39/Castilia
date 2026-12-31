@@ -1494,7 +1494,10 @@ impl<'a> Ctx<'a> {
         let _ = (&padding, &border);
         let mut args = Args { avail_w: cb.width, cb_h: Some(cb.height), forced_w: None, forced_h: None, shrink: true };
         let replaced = self.is_replaced(bx);
-        if s.width.is_auto() && !replaced {
+        // with an aspect ratio a definite size in one axis sets the other instead of the insets
+        let ratio = s.aspect_ratio.is_some_and(|r| r > 0.0) && !replaced;
+        let height_definite = !s.height.is_auto() && (!s.height.has_percent() || cb.height > 0.0);
+        if s.width.is_auto() && !replaced && !(ratio && height_definite) {
             if let (Some(l), Some(r)) = (left, right) {
                 args.forced_w = Some((cb.width - l - r - margin.l - margin.r).max(0.0));
                 args.shrink = false;
@@ -1503,7 +1506,8 @@ impl<'a> Ctx<'a> {
                 args.avail_w = (cb.width - used).max(0.0);
             }
         }
-        if s.height.is_auto() && !replaced && let (Some(t), Some(b)) = (top, bottom) {
+        let width_set = !s.width.is_auto() || (left.is_some() && right.is_some());
+        if s.height.is_auto() && !replaced && !(ratio && width_set) && let (Some(t), Some(b)) = (top, bottom) {
             args.forced_h = Some((cb.height - t - b - margin.t - margin.b).max(0.0));
         }
         let out = self.layout_box(bx, &args, None, false);
