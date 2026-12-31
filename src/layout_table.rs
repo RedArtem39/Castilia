@@ -394,7 +394,7 @@ impl<'a> Ctx<'a> {
         }
         // specified table height distributes extra space to rows
         let total_rows: f32 = st.rows.iter().map(|r| r.height).sum::<f32>() + vs * (nrows as f32 + 1.0);
-        if let Some(th) = s.height.resolve(0.0).filter(|_| !s.height.has_percent()) {
+        if let Some(th) = s.height.resolve(0.0).filter(|_| !s.height.has_percent() && self.ignore_height != Some(bx.id)) {
             let (_, p, b, _) = self.edges(s, content_w);
             let inner = if s.border_box { th - p.v() - b.v() } else { th };
             let inner = inner - top_h;

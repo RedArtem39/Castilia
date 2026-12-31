@@ -222,7 +222,9 @@ impl<'a> Ctx<'a> {
                         };
                         let stretch = self.item_align(st, s) == Align::Stretch && st.width.is_auto();
                         let args = Args { avail_w: cross_w, cb_h: None, forced_w: if stretch { Some(cross_w) } else { None }, forced_h: None, shrink: !stretch };
+                        let saved = self.ignore_height.replace(b.id);
                         let content_min = self.layout_box(b, &args, None, false).h;
+                        self.ignore_height = saved;
                         match size_dim {
                             Dim::Len(..) | Dim::Func(..) => resolve(size_dim).map_or(content_min, |v| content_min.min(to_border(v))),
                             _ => content_min,

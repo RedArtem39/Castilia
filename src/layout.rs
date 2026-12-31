@@ -798,6 +798,8 @@ pub(crate) struct Ctx<'a> {
     pub groups: Vec<ScrollGroup>,
     /// Results of earlier layouts of this document.
     pub cache: Option<&'a core::cell::RefCell<LayoutCache>>,
+    /// Lay this box out as if its `height` were `auto` (content size suggestions).
+    pub ignore_height: Option<NodeId>,
 }
 
 pub(crate) const MAX_DEPTH: usize = 90;
@@ -1230,6 +1232,7 @@ pub(crate) fn layout_with_cache(doc: &Document, styles: &Styles, viewport: Viewp
         fieldset_gap: None,
         groups: Vec::new(),
         cache: if sticky.is_some() { None } else { cache },
+        ignore_height: None,
     };
     ctx.layout_document()
 }
@@ -1615,7 +1618,7 @@ impl<'a> Ctx<'a> {
         let float_count = |fl: &Option<(&mut Floats, f32, f32)>| fl.as_ref().map(|f| f.0.list.len()).unwrap_or(0);
         let floats_before = float_count(&fl);
         let key = match self.cache {
-            Some(_) if bx.pseudo == 0 && bx.id < self.doc.nodes.len() && !is_root && self.cell_border_skip.is_none() && self.fieldset_gap.is_none() && floats_empty(&fl) => Some(LayoutCache::args_key(a, fl.is_some())),
+            Some(_) if bx.pseudo == 0 && bx.id < self.doc.nodes.len() && !is_root && self.ignore_height != Some(bx.id) && self.cell_border_skip.is_none() && self.fieldset_gap.is_none() && floats_empty(&fl) => Some(LayoutCache::args_key(a, fl.is_some())),
             _ => None,
         };
         if let (Some(k), Some(c)) = (key, self.cache)
@@ -1782,7 +1785,9 @@ impl<'a> Ctx<'a> {
         // ---- height ----
         let origin_x = border.l + padding.l;
         let origin_y = border.t + padding.t;
+        let ignore_h = self.ignore_height == Some(bx.id) && bx.pseudo == 0;
         let height_resolved = match &s.height {
+            _ if ignore_h => None,
             Dim::Len(_, pct) if *pct != 0.0 && a.cb_h.is_none() => None,
             d => d.resolve(a.cb_h.unwrap_or(0.0)),
         };
