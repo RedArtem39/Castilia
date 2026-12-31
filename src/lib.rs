@@ -95,7 +95,10 @@ pub(crate) fn embedded_css(document: &Document, link_css: &alloc::collections::B
             _ => {}
         }
         for &c in node.children.iter().rev() {
-            stack.push(c);
+            // template contents are inert
+            if document.nodes[c].kind != NodeKind::Fragment {
+                stack.push(c);
+            }
         }
     }
     css.push_str(external_css);

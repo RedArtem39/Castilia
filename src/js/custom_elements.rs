@@ -663,6 +663,19 @@ fn string_sequence(it: &mut Interp, v: &Value, what: &str) -> Res<Vec<String>> {
 }
 
 fn define(it: &mut Interp, c: &Call) -> Res {
+    // the first definition turns the [CEReactions] hook on only after this call started
+    let own = it.dom.ce.stack.is_empty();
+    if own {
+        it.ce_enter();
+    }
+    let r = define_inner(it, c);
+    if own {
+        it.ce_leave();
+    }
+    r
+}
+
+fn define_inner(it: &mut Interp, c: &Call) -> Res {
     let reg = this_registry(it, c)?;
     let name = it.arg_str(c, 0)?.to_string();
     let ctor_v = c.arg(1);
