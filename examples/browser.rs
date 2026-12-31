@@ -163,6 +163,9 @@ struct App {
     width: f32,
     height: f32,
     frame: Pixmap,
+    /// Last painted toolbar and content: a view repaints only when it changed.
+    top: Offscreen,
+    body: Offscreen,
     /// Which view gets keys: true = the toolbar.
     chrome_focused: bool,
     drag_in_chrome: bool,
@@ -177,7 +180,7 @@ impl App {
         chrome.load_html(CHROME_HTML, "castilia:chrome");
         let mut content = View::new(mk(), font::SystemFont::new().expect("fonts"), Box::new(ContentDelegate(shared.clone())), width, (height - BAR).max(1.0));
         content.load_url(&to_url(start));
-        let mut app = App { chrome, content, shared, width, height, frame: Pixmap::new(width as usize, height as usize), chrome_focused: false, drag_in_chrome: false, shown_url: String::new() };
+        let mut app = App { chrome, content, shared, width, height, frame: Pixmap::new(width as usize, height as usize), top: Offscreen(Pixmap::new(1, 1)), body: Offscreen(Pixmap::new(1, 1)), chrome_focused: false, drag_in_chrome: false, shown_url: String::new() };
         app.sync_address();
         app
     }
@@ -274,19 +277,33 @@ impl App {
     }
 
     /// Paint both views into the window frame.
+    /// Either view has a new frame to show.
+    fn needs_paint(&self) -> bool {
+        self.chrome.needs_paint() || self.content.needs_paint()
+    }
+
     fn paint(&mut self) -> &Pixmap {
         let (w, h) = (self.width as usize, self.height as usize);
-        if self.frame.width != w || self.frame.height != h {
+        let bh = h.saturating_sub(BAR as usize).max(1);
+        let resized = self.frame.width != w || self.frame.height != h;
+        if resized {
             self.frame = Pixmap::new(w, h);
+            self.top = Offscreen(Pixmap::new(w, BAR as usize));
+            self.body = Offscreen(Pixmap::new(w, bh));
         }
-        let mut top = Offscreen(Pixmap::new(w, BAR as usize));
-        self.chrome.paint(&mut top);
-        let mut body = Offscreen(Pixmap::new(w, h.saturating_sub(BAR as usize).max(1)));
-        self.content.paint(&mut body);
-        self.frame.pixels[..top.0.pixels.len().min(w * h)].copy_from_slice(&top.0.pixels[..top.0.pixels.len().min(w * h)]);
+        if resized || self.chrome.needs_paint() {
+            self.chrome.paint(&mut self.top);
+        }
+        if resized || self.content.needs_paint() {
+            self.content.paint(&mut self.body);
+        }
+        let top = &self.top.0.pixels;
+        let n = top.len().min(w * h);
+        self.frame.pixels[..n].copy_from_slice(&top[..n]);
         let off = w * BAR as usize;
-        let n = body.0.pixels.len().min(self.frame.pixels.len().saturating_sub(off));
-        self.frame.pixels[off..off + n].copy_from_slice(&body.0.pixels[..n]);
+        let body = &self.body.0.pixels;
+        let n = body.len().min(self.frame.pixels.len().saturating_sub(off));
+        self.frame.pixels[off..off + n].copy_from_slice(&body[..n]);
         &self.frame
     }
 
@@ -641,7 +658,7 @@ mod platform {
                         }
                         _ => {}
                     }
-                    dirty = true;
+                    dirty |= app.needs_paint();
                 }
                 let now = Instant::now();
                 let ms = now.duration_since(last).as_secs_f64() * 1000.0;
@@ -892,12 +909,13 @@ mod platform {
                             w = nw;
                             h = nh;
                             app.resize(w as f32, h as f32);
+                            dirty = true;
                         }
                         Ev::Size(..) => {}
-                        Ev::Paint => {}
+                        Ev::Paint => dirty = true,
                         Ev::Input(i) => app.input(i),
                     }
-                    dirty = true;
+                    dirty |= app.needs_paint();
                 }
                 let now = Instant::now();
                 let ms = now.duration_since(last).as_secs_f64() * 1000.0;
