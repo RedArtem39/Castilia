@@ -47,7 +47,17 @@ struct Fnt {
 
 impl Fnt {
     fn parse(data: Vec<u8>, index: u32) -> Option<Fnt> {
-        let data: &'static [u8] = Box::leak(data.into_boxed_slice());
+        // font data is leaked so faces can borrow it; leak each distinct file once per process
+        // (views and test runners create many font sets)
+        thread_local! {
+            static LEAKED: RefCell<FxMap<u64, &'static [u8]>> = RefCell::new(FxMap::default());
+        }
+        let mut h = Fx::default();
+        h.write_u64(data.len() as u64);
+        h.write(&data[..data.len().min(1 << 16)]);
+        h.write(&data[data.len().saturating_sub(1 << 16)..]);
+        let key = h.finish();
+        let data: &'static [u8] = LEAKED.with(|m| *m.borrow_mut().entry(key).or_insert_with(|| Box::leak(data.into_boxed_slice())));
         let face = Face::parse(data, index).ok()?;
         let upem = face.units_per_em() as f32;
         if upem <= 0.0 {
