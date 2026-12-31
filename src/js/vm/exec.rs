@@ -842,6 +842,15 @@ impl Interp {
                     let v = self.super_get_pub(home, &key, &this)?;
                     f.stack.push(v);
                 }
+                Op::GetSuperElemMethod => {
+                    let kv = Self::pop(f);
+                    let this = self.this_value(&f.env)?;
+                    let key = self.to_key(&kv)?;
+                    let home = self.func_ctx_pub(&f.env).and_then(|c| c.home.clone());
+                    let v = self.super_get_pub(home, &key, &this)?;
+                    f.stack.push(this);
+                    f.stack.push(v);
+                }
                 Op::GetSuperMethod(k) => {
                     let this = self.this_value(&f.env)?;
                     let home = self.func_ctx_pub(&f.env).and_then(|c| c.home.clone());

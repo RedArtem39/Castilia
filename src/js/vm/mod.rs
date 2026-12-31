@@ -108,6 +108,7 @@ pub enum Op {
     SetElem,
     GetSuper(u32),
     GetSuperElem,
+    GetSuperElemMethod,
     /// pushes `this` then the super property (method call).
     GetSuperMethod(u32),
     SetSuper(u32),

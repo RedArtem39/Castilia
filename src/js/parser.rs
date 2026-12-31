@@ -1737,6 +1737,9 @@ impl<'i> Parser<'i> {
                 Ok(Expr::Template(cooked, ex))
             }
             Tok::Regex(p, f) => {
+                if let Err(e) = crate::js::regex::validate(&p, &f) {
+                    return self.err(&format!("Invalid regular expression: /{p}/{f}: {e}"));
+                }
                 self.advance()?;
                 Ok(Expr::Regex(p, f))
             }

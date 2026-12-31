@@ -163,6 +163,7 @@ pub fn compile_function(it: &mut Interp, def: &Rc<FuncDef>) -> CResult<Code> {
                 | Op::SuperCallSpread
                 | Op::GetSuper(_)
                 | Op::GetSuperElem
+                | Op::GetSuperElemMethod
                 | Op::GetSuperMethod(_)
                 | Op::SetSuper(_)
                 | Op::SetSuperElem
@@ -1600,6 +1601,10 @@ impl Compiler {
             Expr::SuperDot(name) => {
                 let k = self.str_key(name);
                 self.emit(Op::GetSuperMethod(k));
+            }
+            Expr::SuperMember(p) => {
+                self.expr(p)?;
+                self.emit(Op::GetSuperElemMethod);
             }
             Expr::Paren(inner) if matches!(**inner, Expr::Dot { .. } | Expr::Member { .. } | Expr::PrivateMember { .. }) => self.callee(inner)?,
             other => {

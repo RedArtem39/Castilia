@@ -24,6 +24,7 @@ pub mod misc;
 pub mod number;
 pub mod object;
 pub mod promise;
+pub mod regexp;
 pub mod string;
 
 fn noop(_: &mut Interp, _: &Call) -> Res {

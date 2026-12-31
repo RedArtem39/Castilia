@@ -18,6 +18,7 @@ pub mod modules;
 pub mod ops;
 pub mod parser;
 pub mod regex;
+pub mod unicode_tables;
 pub mod url;
 pub mod value;
 pub mod vm;

@@ -530,13 +530,16 @@ impl Lexer {
             match c {
                 '\\' => {
                     if let Some(n) = self.rest().chars().next() {
+                        if matches!(n, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                            return self.err("unterminated regex");
+                        }
                         self.pos += n.len_utf8();
                     }
                 }
                 '[' => in_class = true,
                 ']' => in_class = false,
                 '/' if !in_class => break,
-                '\n' => return self.err("unterminated regex"),
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => return self.err("unterminated regex"),
                 _ => {}
             }
         }

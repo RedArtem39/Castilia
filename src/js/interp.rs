@@ -1856,6 +1856,14 @@ impl Interp {
                 let f = self.super_get(home, &Key::S(name.clone()), &this)?;
                 Ok((f, this))
             }
+            Expr::SuperMember(p) => {
+                let this = self.this_value(env)?;
+                let kv = self.eval(p, env)?;
+                let key = self.to_key(&kv)?;
+                let home = self.func_ctx(env).and_then(|f| f.home.clone());
+                let f = self.super_get(home, &key, &this)?;
+                Ok((f, this))
+            }
             Expr::Paren(inner) if matches!(**inner, Expr::Dot { .. } | Expr::Member { .. }) => self.eval_callee(inner, env),
             Expr::OptChain(inner) => match self.eval_callee(inner, env) {
                 Err(Ctl::OptShort) => Ok((Value::Undefined, Value::Undefined)),
