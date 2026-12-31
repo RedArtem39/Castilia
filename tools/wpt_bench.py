@@ -44,7 +44,7 @@ LINK = re.compile(r"<link\b[^>]*>", re.I)
 ATTR = re.compile(r"""(\w[\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
 FUZZY = re.compile(r"""<meta\b[^>]*name\s*=\s*["']?fuzzy["']?[^>]*>""", re.I)
 
-AREAS_HARNESS = ["dom/nodes", "dom/events", "uievents", "html/semantics/forms", "html/editing"]
+AREAS_HARNESS = os.environ.get("WPT_AREAS", "dom/nodes dom/events uievents html/semantics/forms html/editing").split()
 
 
 def area_of(rel: str) -> str:

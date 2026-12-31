@@ -130,6 +130,14 @@ impl Interp {
         }
         doc.free.extend(freed.iter().copied());
         doc.shadow_roots.retain(|h, r| !is_freed(h) && !is_freed(r));
+        doc.shadow_host.retain(|r, h| !is_freed(h) && !is_freed(r));
+        doc.shadow_info.retain(|r, _| !is_freed(r));
+        doc.manual_slots.retain(|s, _| !is_freed(s));
+        for v in doc.manual_slots.values_mut() {
+            v.retain(|n| !is_freed(n));
+        }
+        doc.undefined.retain(|n| !is_freed(n));
+        doc.custom_states.retain(|n, _| !is_freed(n));
         doc.adopted_css.retain(|k, _| !is_freed(k));
         doc.sheet_override.retain(|k, _| !is_freed(k));
         // runtime tables keyed by node

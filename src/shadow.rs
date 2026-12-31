@@ -13,12 +13,106 @@ use alloc::{
 
 pub struct Composed {
     pub doc: Document,
-    /// Scoped CSS collected from `<style>` elements inside shadow roots.
+    /// CSS of each shadow tree: (shadow root, adopted sheets and `<style>` text in order).
+    pub scoped: Vec<(NodeId, String)>,
+    /// Kept for callers that still want one sheet of text (empty: scoping needs `scoped`).
     pub css: String,
 }
 
 fn is_slot(doc: &Document, id: NodeId) -> bool {
     doc.nodes[id].tag() == Some("slot")
+}
+
+fn is_slottable(doc: &Document, id: NodeId) -> bool {
+    matches!(doc.nodes[id].kind, NodeKind::Element { .. } | NodeKind::Text(_))
+}
+
+/// Slots of a shadow tree in tree order (template contents excluded).
+pub fn slots_in_tree(doc: &Document, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack: Vec<NodeId> = doc.nodes[root].children.iter().rev().copied().collect();
+    while let Some(id) = stack.pop() {
+        if is_slot(doc, id) {
+            out.push(id);
+        }
+        if doc.nodes[id].kind == NodeKind::Fragment {
+            continue;
+        }
+        stack.extend(doc.nodes[id].children.iter().rev().copied().filter(|&c| doc.nodes[c].kind != NodeKind::Fragment));
+    }
+    out
+}
+
+fn slot_name(doc: &Document, slot: NodeId) -> &str {
+    doc.nodes[slot].attribute("name").unwrap_or("")
+}
+
+fn slottable_name(doc: &Document, node: NodeId) -> &str {
+    doc.nodes[node].attribute("slot").unwrap_or("")
+}
+
+/// "Find a slot": the slot of the parent's shadow tree that `node` is assigned to.
+pub fn find_slot(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if !is_slottable(doc, node) {
+        return None;
+    }
+    let parent = doc.nodes[node].parent?;
+    let root = *doc.shadow_roots.get(&parent)?;
+    let manual = doc.shadow_info.get(&root).is_some_and(|i| i.manual);
+    let slots = slots_in_tree(doc, root);
+    if manual {
+        return slots.into_iter().find(|s| doc.manual_slots.get(s).is_some_and(|l| l.contains(&node)));
+    }
+    let name = slottable_name(doc, node);
+    slots.into_iter().find(|&s| slot_name(doc, s) == name)
+}
+
+/// "Find slottables": nodes assigned to `slot` (empty when the slot is not in a shadow tree).
+pub fn find_slottables(doc: &Document, slot: NodeId) -> Vec<NodeId> {
+    let root = doc.root_of(slot);
+    let Some(&host) = doc.shadow_host.get(&root) else { return Vec::new() };
+    let manual = doc.shadow_info.get(&root).is_some_and(|i| i.manual);
+    let slots = slots_in_tree(doc, root);
+    if manual {
+        let Some(list) = doc.manual_slots.get(&slot) else { return Vec::new() };
+        // a node given to several slots belongs to the first of them in tree order
+        return list
+            .iter()
+            .copied()
+            .filter(|&n| doc.nodes[n].parent == Some(host) && slots.iter().find(|s| doc.manual_slots.get(s).is_some_and(|l| l.contains(&n))) == Some(&slot))
+            .collect();
+    }
+    let name = slot_name(doc, slot);
+    if slots.iter().find(|&&s| slot_name(doc, s) == name) != Some(&slot) {
+        return Vec::new();
+    }
+    doc.nodes[host].children.iter().copied().filter(|&c| is_slottable(doc, c) && slottable_name(doc, c) == name).collect()
+}
+
+/// "Find flattened slottables".
+pub fn flattened_slottables(doc: &Document, slot: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let root = doc.root_of(slot);
+    if !doc.shadow_host.contains_key(&root) {
+        return out;
+    }
+    for n in find_slottables(doc, slot) {
+        if is_slot(doc, n) && doc.shadow_host.contains_key(&doc.root_of(n)) {
+            out.extend(flattened_slottables(doc, n));
+        } else {
+            out.push(n);
+        }
+    }
+    if out.is_empty() {
+        for &c in &doc.nodes[slot].children {
+            if is_slot(doc, c) {
+                out.extend(flattened_slottables(doc, c));
+            } else if is_slottable(doc, c) {
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// Light-tree children of `host` assigned to the slot named `name` ("" = default slot).
@@ -37,14 +131,65 @@ pub fn assigned_nodes(doc: &Document, host: NodeId, name: &str) -> Vec<NodeId> {
 
 /// The shadow host whose root contains `node` (walking up through fragments), if any.
 pub fn host_of(doc: &Document, node: NodeId) -> Option<NodeId> {
-    let mut cur = node;
-    loop {
-        match doc.nodes[cur].parent {
-            Some(p) => cur = p,
-            None => break,
+    doc.shadow_host.get(&doc.root_of(node)).copied()
+}
+
+/// Every slot of every shadow tree with its assigned nodes (for `slotchange` bookkeeping).
+pub fn all_assignments(doc: &Document) -> alloc::collections::BTreeMap<NodeId, Vec<NodeId>> {
+    let mut out = alloc::collections::BTreeMap::new();
+    for (&host, &root) in &doc.shadow_roots {
+        let manual = doc.shadow_info.get(&root).is_some_and(|i| i.manual);
+        let slots = slots_in_tree(doc, root);
+        let mut lists: Vec<Vec<NodeId>> = slots.iter().map(|_| Vec::new()).collect();
+        if manual {
+            for (i, &s) in slots.iter().enumerate() {
+                if let Some(l) = doc.manual_slots.get(&s) {
+                    for &n in l {
+                        if doc.nodes[n].parent == Some(host) && slots.iter().position(|t| doc.manual_slots.get(t).is_some_and(|l| l.contains(&n))) == Some(i) {
+                            lists[i].push(n);
+                        }
+                    }
+                }
+            }
+        } else {
+            for &c in &doc.nodes[host].children {
+                if !is_slottable(doc, c) {
+                    continue;
+                }
+                let name = slottable_name(doc, c);
+                if let Some(i) = slots.iter().position(|&s| slot_name(doc, s) == name) {
+                    lists[i].push(c);
+                }
+            }
+        }
+        for (s, l) in slots.into_iter().zip(lists) {
+            out.insert(s, l);
         }
     }
-    doc.shadow_roots.iter().find(|e| *e.1 == cur).map(|e| *e.0)
+    out
+}
+
+/// Collect the style text of one shadow tree: adopted sheets, then `<style>` elements.
+fn tree_css(doc: &Document, root: NodeId) -> String {
+    let mut css = String::new();
+    if let Some(text) = doc.adopted_css.get(&root) {
+        css.push_str(text);
+        css.push('\n');
+    }
+    let mut stack: Vec<NodeId> = doc.nodes[root].children.iter().rev().copied().collect();
+    while let Some(id) = stack.pop() {
+        if doc.nodes[id].tag() == Some("style") {
+            let text = doc.sheet_override.get(&id).cloned().unwrap_or_else(|| doc.text_content(id).unwrap_or_default());
+            css.push_str(&text);
+            css.push('\n');
+            continue;
+        }
+        if doc.nodes[id].kind == NodeKind::Fragment || doc.nodes[id].tag() == Some("template") {
+            continue;
+        }
+        stack.extend(doc.nodes[id].children.iter().rev().copied());
+    }
+    css
 }
 
 pub fn compose(doc: &Document) -> Option<Composed> {
@@ -52,61 +197,30 @@ pub fn compose(doc: &Document) -> Option<Composed> {
         return None;
     }
     let mut d = doc.clone();
-    let mut css = String::new();
-    let mut counter = 0usize;
-    // hosts that are reachable from the document root (directly or through other shadow trees)
-    let hosts: Vec<(NodeId, NodeId)> = doc.shadow_roots.iter().map(|(&h, &r)| (h, r)).collect();
-    for (host, root) in hosts {
-        counter += 1;
-        let n = counter;
-        d.set_attribute(host, "data-cs-host", &n.to_string());
-        // adopted style sheets come first, then <style> elements (document order)
-        if let Some(text) = doc.adopted_css.get(&root) {
-            css.push_str(&scope_css(text, n));
-            css.push('\n');
+    let mut scoped = Vec::new();
+    let assignments = all_assignments(doc);
+    for (&host, &root) in &doc.shadow_roots {
+        let css = tree_css(doc, root);
+        if !css.trim().is_empty() {
+            scoped.push((root, css));
         }
-        // mark the shadow tree and collect its styles
-        let mut stack: Vec<NodeId> = doc.nodes[root].children.clone();
-        while let Some(id) = stack.pop() {
-            if matches!(doc.nodes[id].kind, NodeKind::Element { .. }) {
-                d.set_attribute(id, "data-cs-scope", &n.to_string());
-                if doc.nodes[id].tag() == Some("style") {
-                    let text = doc.sheet_override.get(&id).cloned().unwrap_or_else(|| doc.text_content(id).unwrap_or_default());
-                    css.push_str(&scope_css(&text, n));
-                    css.push('\n');
-                }
-            }
-            if doc.nodes[id].tag() != Some("template") {
-                stack.extend(doc.nodes[id].children.iter().copied());
-            }
-        }
-        // slot distribution inside this shadow tree
-        let light: Vec<NodeId> = doc.nodes[host].children.clone();
         let top: Vec<NodeId> = doc.nodes[root].children.clone();
-        let _ = light;
         d.nodes[host].children = top.clone();
         for &c in &top {
             d.nodes[c].parent = Some(host);
         }
-        let mut stack = top;
-        while let Some(id) = stack.pop() {
-            if is_slot(doc, id) {
-                let name = doc.nodes[id].attribute("name").unwrap_or("").to_string();
-                let assigned = assigned_nodes(doc, host, &name);
-                if !assigned.is_empty() {
-                    for &a in &assigned {
-                        d.nodes[a].parent = Some(id);
-                    }
-                    d.nodes[id].children = assigned;
-                }
-                // fallback content stays when nothing is assigned
-            }
-            if doc.nodes[id].tag() != Some("template") {
-                stack.extend(d.nodes[id].children.clone());
-            }
-        }
     }
-    Some(Composed { doc: d, css })
+    for (slot, assigned) in assignments {
+        if assigned.is_empty() {
+            continue;
+        }
+        for &a in &assigned {
+            d.nodes[a].parent = Some(slot);
+        }
+        d.nodes[slot].children = assigned;
+    }
+    d.light = Some(alloc::rc::Rc::new(doc.clone()));
+    Some(Composed { doc: d, scoped, css: String::new() })
 }
 
 /// Rewrite the selectors of `css` so that they only match inside shadow tree `n`.

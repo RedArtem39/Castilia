@@ -30,7 +30,20 @@ fn attach_declarative_shadow_roots(doc: &mut Document) {
         doc.nodes[frag].parent = None;
         doc.nodes[host].children.retain(|&c| c != id);
         doc.nodes[id].parent = None;
-        doc.shadow_roots.insert(host, frag);
+        let t = &doc.nodes[id];
+        let mode = t.attribute("shadowrootmode").unwrap_or("").to_ascii_lowercase();
+        if mode != "open" && mode != "closed" {
+            continue;
+        }
+        let info = crate::dom::ShadowInfo {
+            closed: mode == "closed",
+            delegates_focus: t.attribute("shadowrootdelegatesfocus").is_some(),
+            manual: t.attribute("shadowrootslotassignment").is_some_and(|v| v.eq_ignore_ascii_case("manual")),
+            clonable: t.attribute("shadowrootclonable").is_some(),
+            serializable: t.attribute("shadowrootserializable").is_some(),
+            declarative: true,
+        };
+        doc.attach_shadow(host, frag, info);
     }
 }
 

@@ -111,6 +111,30 @@ pub struct DomState {
     pub style_cache: Option<(u64, Rc<crate::css::Styles>)>,
     /// Per-node computed styles for `getComputedStyle`, valid for one DOM version.
     pub node_style_cache: (u64, BTreeMap<usize, Rc<crate::css::Style>>),
+    /// Flat tree copy and scoped sheet used by `getComputedStyle` when shadow trees exist.
+    pub composed_cache: Option<(u64, Rc<(crate::dom::Document, Rc<crate::css::StyleSheet>)>)>,
+    /// Slot assignments seen by the last `slotchange` check (non-empty lists only).
+    pub slot_snapshot: BTreeMap<NodeId, Vec<NodeId>>,
+    pub slot_check_queued: bool,
+    /// Custom element names defined with `disabledFeatures` containing "shadow".
+    pub ce_disabled_shadow: Vec<String>,
+    /// Custom element registries, definitions, states and reaction queues.
+    pub ce: super::custom_elements::CeData,
+    /// Node document of nodes created by a document other than the main one (and not in a tree).
+    pub owner: BTreeMap<NodeId, NodeId>,
+    /// Child browsing contexts: document root → window object.
+    pub child_windows: BTreeMap<NodeId, Obj>,
+    pub ce_doc_marked: bool,
+    /// Iframe elements with a child browsing context.
+    pub frames: BTreeMap<NodeId, super::iframe::Frame>,
+    /// Global lexical environments of child windows, by document root.
+    pub child_envs: BTreeMap<NodeId, super::interp::Env>,
+    /// `readyState` of child documents.
+    pub frame_ready: BTreeMap<NodeId, &'static str>,
+    /// The page's window while a child window is the global object.
+    pub main_global: Option<Obj>,
+    /// `document.write` text of non-page documents between `open()` and `close()`.
+    pub write_buffers: BTreeMap<NodeId, String>,
     /// Cascade recomputations in this task and in total (both capped; stale styles are used beyond).
     pub style_recomputes: (u32, u32),
 }
@@ -150,6 +174,19 @@ impl Default for DomState {
             style_sheet: None,
             style_cache: None,
             node_style_cache: (u64::MAX, BTreeMap::new()),
+            composed_cache: None,
+            slot_snapshot: BTreeMap::new(),
+            slot_check_queued: false,
+            ce_disabled_shadow: Vec::new(),
+            ce: Default::default(),
+            owner: BTreeMap::new(),
+            child_windows: BTreeMap::new(),
+            ce_doc_marked: false,
+            frames: BTreeMap::new(),
+            child_envs: BTreeMap::new(),
+            frame_ready: BTreeMap::new(),
+            main_global: None,
+            write_buffers: BTreeMap::new(),
             style_recomputes: (0, 0),
         }
     }
@@ -231,6 +268,7 @@ impl Interp {
             Some(NodeKind::Text(_)) => self.protos().text.clone(),
             Some(NodeKind::Comment(_)) => self.protos().extra.get("comment").cloned().unwrap_or_else(|| self.protos().text.clone()),
             Some(NodeKind::Document) => self.protos().document.clone(),
+            Some(NodeKind::Fragment) if self.doc().is_some_and(|d| d.is_shadow_root(id)) => self.protos().extra.get("shadowroot").or_else(|| self.protos().extra.get("fragment")).cloned().unwrap_or_else(|| self.protos().node.clone()),
             Some(NodeKind::Fragment) => self.protos().extra.get("fragment").cloned().unwrap_or_else(|| self.protos().node.clone()),
             None => self.protos().node.clone(),
         };
@@ -402,26 +440,34 @@ impl Interp {
                 self.note_children(op, Vec::new(), vec![child]);
             }
         }
+        let old_doc = self.node_document(child);
+        let new_doc = self.node_document(parent);
+        let doc = self.dom()?;
         if !doc.insert_before(parent, child, before) {
             return Err(self.error_ctl("HierarchyRequestError", "The new child element contains the parent."));
+        }
+        if old_doc != new_doc {
+            self.adopt_into(child, old_doc, new_doc);
         }
         self.dom.dirty = true;
         self.dom.version += 1;
         self.note_children(parent, vec![child], Vec::new());
         self.after_insert(child)?;
-        if self.dom()?.is_connected(child) {
-            self.custom_element_callbacks(child, "connectedCallback");
-        }
+        self.ce_inserted(child);
         Ok(())
     }
 
     pub fn dom_remove(&mut self, child: NodeId) -> Res<()> {
         let doc = self.dom()?;
         if let Some(p) = doc.nodes[child].parent {
+            let was_connected = doc.is_connected(child);
             doc.remove(child);
             self.dom.dirty = true;
-        self.dom.version += 1;
-            self.custom_element_callbacks(child, "disconnectedCallback");
+            self.dom.version += 1;
+            if was_connected {
+                self.ce_removed(child);
+                self.frames_removed(child);
+            }
             self.note_children(p, Vec::new(), vec![child]);
         }
         Ok(())
@@ -441,6 +487,10 @@ impl Interp {
         }
         self.dom.dirty = true;
         self.dom.version += 1;
+        self.ce_attr_changed(id, &name, old.clone(), Some(value.to_string()));
+        if (name == "src" || name == "srcdoc") && self.dom.frames.contains_key(&id) {
+            self.frame_navigate(id);
+        }
         self.note_attr(id, &name, old);
         if name == "src" && self.tag_name(id) == "script" {
             self.maybe_run_script(id)?;
@@ -453,17 +503,24 @@ impl Interp {
         let name = name.to_ascii_lowercase();
         if name == "type" && doc.nodes[id].tag() == Some("input") && doc.nodes[id].attribute("type").is_some() {
             let t = crate::forms::input_type(doc, id);
+            let old = doc.nodes[id].attribute("type").map(String::from);
             doc.remove_attribute_raw(id, "type");
             input_type_changed(doc, id, t);
             self.dom.dirty = true;
             self.dom.version += 1;
+            self.ce_attr_changed(id, "type", old.clone(), None);
+            self.note_attr(id, "type", old);
             return Ok(());
         }
         if let NodeKind::Element { attributes, .. } = &mut doc.nodes[id].kind {
             if let Some(pos) = attributes.iter().position(|(k, _)| *k == name) {
                 let (_, old) = attributes.remove(pos);
                 self.dom.dirty = true;
-        self.dom.version += 1;
+                self.dom.version += 1;
+                self.ce_attr_changed(id, &name, Some(old.clone()), None);
+                if (name == "src" || name == "srcdoc") && self.dom.frames.contains_key(&id) {
+                    self.frame_navigate(id);
+                }
                 self.note_attr(id, &name, Some(old));
             }
         }
@@ -501,25 +558,37 @@ impl Interp {
         self.dom.version += 1;
         if connected {
             for &r in &removed {
-                self.custom_element_callbacks(r, "disconnectedCallback");
+                self.ce_removed(r);
+                self.frames_removed(r);
             }
         }
         self.note_children(id, added.clone(), removed);
         for a in added {
             self.after_insert(a)?;
-            if connected {
-                self.custom_element_callbacks(a, "connectedCallback");
-            }
+            self.ce_inserted(a);
         }
         Ok(())
     }
 
+    /// Is `id` in the main document or in the document of a child browsing context?
+    pub fn has_browsing_context(&mut self, id: NodeId) -> bool {
+        let Some(d) = self.doc() else { return false };
+        if d.in_main_document(id) {
+            return true;
+        }
+        if self.dom.child_windows.is_empty() || !d.is_connected(id) {
+            return false;
+        }
+        let r = self.node_document(id);
+        self.dom.child_windows.contains_key(&r)
+    }
+
     /// Hook after a node entered the tree: run dynamically inserted scripts.
     pub fn after_insert(&mut self, id: NodeId) -> Res<()> {
-        let doc = self.dom()?;
-        if !doc.is_connected(id) {
+        if !self.has_browsing_context(id) {
             return Ok(());
         }
+        let doc = self.dom()?;
         let mut stack = vec![id];
         let mut scripts = Vec::new();
         while let Some(n) = stack.pop() {
@@ -539,6 +608,7 @@ impl Interp {
         for l in links {
             self.load_stylesheet_link(l);
         }
+        self.frames_inserted(id);
         // scripts created through innerHTML never execute (per spec); only DOM-API inserted ones do.
         if self.parsing_html_scripts {
             return Ok(());
@@ -574,10 +644,10 @@ impl Interp {
         if self.executed_scripts.contains(&id) {
             return Ok(());
         }
-        let doc = self.dom()?;
-        if !doc.is_connected(id) {
+        if !self.has_browsing_context(id) {
             return Ok(());
         }
+        let doc = self.dom()?;
         let ty = doc.nodes[id].attribute("type").unwrap_or("").to_ascii_lowercase();
         let runnable = ty.is_empty() || matches!(ty.as_str(), "text/javascript" | "application/javascript" | "module" | "text/ecmascript" | "application/ecmascript");
         if !runnable {
@@ -631,7 +701,8 @@ impl Interp {
         }
         let prev = self.current_script;
         self.current_script = Some(id);
-        let r = self.eval_script(&code);
+        let sdoc = self.node_document(id);
+        let r = if self.dom.child_windows.contains_key(&sdoc) { self.with_frame_global(sdoc, |it| it.eval_script(&code)) } else { self.eval_script(&code) };
         // a top-level task: its microtasks still see `document.currentScript`
         if self.depth == 0 && self.vm_frames == 0 {
             self.run_microtasks();

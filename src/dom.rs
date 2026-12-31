@@ -84,6 +84,31 @@ pub struct Document {
     pub values: alloc::collections::BTreeMap<NodeId, alloc::string::String>,
     /// Text selections of text controls: (start, end, direction) in UTF-16 units.
     pub selections: alloc::collections::BTreeMap<NodeId, (u32, u32, u8)>,
+    /// Shadow root → its host (the reverse of `shadow_roots`).
+    pub shadow_host: alloc::collections::BTreeMap<NodeId, NodeId>,
+    /// Shadow root options (`attachShadow` init or declarative attributes).
+    pub shadow_info: alloc::collections::BTreeMap<NodeId, ShadowInfo>,
+    /// Slots of shadow roots in manual assignment mode → nodes given to `slot.assign()`.
+    pub manual_slots: alloc::collections::BTreeMap<NodeId, Vec<NodeId>>,
+    /// Elements that are not "defined" (custom elements not yet upgraded; `:defined` fails).
+    pub undefined: alloc::collections::BTreeSet<NodeId>,
+    /// Custom states of custom elements (`ElementInternals.states`, matched by `:state()`).
+    pub custom_states: alloc::collections::BTreeMap<NodeId, Vec<String>>,
+    /// For a composed (flat tree) copy: the original document, whose tree selectors match against.
+    pub light: Option<alloc::rc::Rc<Document>>,
+}
+
+/// Options of a shadow root.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShadowInfo {
+    pub closed: bool,
+    pub delegates_focus: bool,
+    /// `slotAssignment: "manual"`.
+    pub manual: bool,
+    pub clonable: bool,
+    pub serializable: bool,
+    /// Created by a `<template shadowrootmode>` (may be replaced by `attachShadow` once).
+    pub declarative: bool,
 }
 
 impl Document {
@@ -158,6 +183,20 @@ impl Document {
         if let Some(v) = self.values.get(&id).cloned() {
             self.values.insert(copy, v);
         }
+        // a clonable shadow root comes along (whether or not the clone is deep)
+        if let Some(&sr) = self.shadow_roots.get(&id)
+            && let Some(info) = self.shadow_info.get(&sr).copied()
+            && info.clonable
+        {
+            let frag = self.push(NodeKind::Fragment, None);
+            self.attach_shadow(copy, frag, info);
+            let kids = self.nodes[sr].children.clone();
+            for k in kids {
+                let c = self.clone_node(k, true);
+                self.nodes[c].parent = Some(frag);
+                self.nodes[frag].children.push(c);
+            }
+        }
         if deep {
             let kids = self.nodes[id].children.clone();
             for k in kids {
@@ -207,20 +246,69 @@ impl Document {
         Some(result)
     }
 
-    /// Shadow-including connectedness: a node inside a shadow tree is connected when its host is.
-    pub fn is_connected(&self, id: NodeId) -> bool {
+    /// Is `id` in the main document (through shadow hosts)?
+    pub fn in_main_document(&self, id: NodeId) -> bool {
         let mut current = Some(id);
         let mut hops = 0;
         while let Some(next) = current {
             if next == self.root {
                 return true;
             }
+            hops += 1;
+            if hops > 1_000_000 {
+                return false;
+            }
+            current = match self.nodes.get(next).and_then(|node| node.parent) {
+                Some(p) => Some(p),
+                None => self.shadow_host.get(&next).copied(),
+            };
+        }
+        false
+    }
+
+    /// Make `root` (a fragment) the shadow root of `host`.
+    pub fn attach_shadow(&mut self, host: NodeId, root: NodeId, info: ShadowInfo) {
+        if let Some(old) = self.shadow_roots.insert(host, root) {
+            self.shadow_host.remove(&old);
+            self.shadow_info.remove(&old);
+        }
+        self.shadow_host.insert(root, host);
+        self.shadow_info.insert(root, info);
+    }
+
+    /// The root of `node`'s tree (the document node, a shadow root, a fragment or a detached node).
+    pub fn root_of(&self, node: NodeId) -> NodeId {
+        let mut cur = node;
+        let mut guard = 0;
+        while let Some(p) = self.nodes[cur].parent {
+            cur = p;
+            guard += 1;
+            if guard > 100_000 {
+                break;
+            }
+        }
+        cur
+    }
+
+    /// Is `node` a shadow root?
+    pub fn is_shadow_root(&self, node: NodeId) -> bool {
+        self.shadow_host.contains_key(&node)
+    }
+
+    /// Shadow-including connectedness: a node inside a shadow tree is connected when its host is.
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        let mut current = Some(id);
+        let mut hops = 0;
+        while let Some(next) = current {
+            if next == self.root || (self.nodes[next].parent.is_none() && self.nodes[next].kind == NodeKind::Document) {
+                return true;
+            }
             current = match self.nodes.get(next).and_then(|node| node.parent) {
                 Some(p) => Some(p),
                 // a shadow root continues at its host
-                None if !self.shadow_roots.is_empty() && hops < 64 => {
+                None if hops < 64 => {
                     hops += 1;
-                    self.shadow_roots.iter().find(|e| *e.1 == next).map(|e| *e.0)
+                    self.shadow_host.get(&next).copied()
                 }
                 None => None,
             };
@@ -287,6 +375,12 @@ impl Document {
             scroll: alloc::collections::BTreeMap::new(),
             values: alloc::collections::BTreeMap::new(),
             selections: alloc::collections::BTreeMap::new(),
+            shadow_host: alloc::collections::BTreeMap::new(),
+            shadow_info: alloc::collections::BTreeMap::new(),
+            manual_slots: alloc::collections::BTreeMap::new(),
+            undefined: alloc::collections::BTreeSet::new(),
+            custom_states: alloc::collections::BTreeMap::new(),
+            light: None,
         };
         document.root = document.push(NodeKind::Document, None);
         let html = document.push(

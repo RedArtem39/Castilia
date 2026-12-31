@@ -66,7 +66,14 @@ pub fn setup(it: &mut Interp) {
     });
     it.def_method(&ep, "composedPath", 0, |it, c| {
         let p = it.get_str(&c.this, "__path")?;
-        Ok(if p.is_undefined() { it.new_array(Vec::new()) } else { p })
+        if p.is_undefined() {
+            return Ok(it.new_array(Vec::new()));
+        }
+        let items = it.array_like_to_vec(&p)?;
+        let fl = it.get_str(&c.this, "__pflags")?;
+        let flags: Vec<u8> = if fl.is_undefined() { Vec::new() } else { it.array_like_to_vec(&fl)?.iter().map(|v| if let Value::Num(n) = v { *n as u8 } else { 0 }).collect() };
+        let cur = it.get_str(&c.this, "currentTarget")?;
+        Ok(super::shadow_dom::composed_path(it, &items, &flags, &cur))
     });
     it.def_method(&ep, "initEvent", 3, |it, c| {
         if let Value::Obj(o) = &c.this {
@@ -249,6 +256,12 @@ impl Interp {
         self.define_data(&ev, Key::str("bubbles"), Value::Bool(bubbles), ALL);
         self.define_data(&ev, Key::str("cancelable"), Value::Bool(cancelable), ALL);
         self.define_data(&ev, Key::str("isTrusted"), Value::Bool(true), ALL);
+        // UA-dispatched UI events cross shadow boundaries
+        if matches!(class, "UIEvent" | "MouseEvent" | "PointerEvent" | "WheelEvent" | "KeyboardEvent" | "InputEvent" | "FocusEvent" | "TouchEvent" | "CompositionEvent" | "DragEvent")
+            || matches!(ty, "click" | "dblclick" | "auxclick" | "contextmenu" | "focus" | "blur" | "focusin" | "focusout" | "input" | "beforeinput" | "keydown" | "keyup" | "keypress")
+        {
+            self.define_data(&ev, Key::str("composed"), Value::Bool(true), ALL);
+        }
         for (k, v) in props {
             self.define_data(&ev, Key::str(k), v.clone(), ALL);
         }
@@ -281,74 +294,208 @@ impl Interp {
         Ok(())
     }
 
-    /// Dispatch `ev` at `target` through capture → target → bubble phases. Returns `!defaultPrevented`.
+    /// Dispatch `ev` at `target` (DOM "dispatch": event path through slots and shadow roots,
+    /// retargeting of `target`/`relatedTarget`, capture → target → bubble). Returns `!defaultPrevented`.
     pub fn dispatch_event_obj(&mut self, target: &Value, ev: &Obj) -> Res<bool> {
         let ev_v = Value::Obj(ev.clone());
         let ty: Rc<str> = match self.get_str(&ev_v, "type")? {
             Value::Str(s) => s,
             v => self.to_str(&v)?,
         };
-        self.define_data(ev, Key::str("target"), target.clone(), ALL);
-        self.define_data(ev, Key::str("srcElement"), target.clone(), ALL);
         let bubbles = self.get_str(&ev_v, "bubbles")?.truthy();
-        // path: (key, value) from target upwards
-        let mut path: Vec<(usize, Value)> = Vec::new();
-        let tkey = self.listener_key(target).unwrap_or(0);
-        path.push((tkey, target.clone()));
-        let is_node = matches!(target, Value::Obj(o) if matches!(o.borrow().class, Class::Node(_)));
-        if is_node {
-            let mut cur = self.node_id(target)?;
-            loop {
-                let next = match self.dom()?.nodes[cur].parent {
-                    Some(p) => Some(p),
-                    // a shadow root continues the path at its host
-                    None => crate::shadow::host_of(self.dom()?, cur).filter(|&h| h != cur),
-                };
-                let Some(p) = next else { break };
-                let w = self.wrap(p);
-                path.push((p, w));
-                cur = p;
+        let composed_flag = self.get_str(&ev_v, "composed")?.truthy();
+        let orig_related = self.get_str(&ev_v, "relatedTarget")?;
+        let orig_related = if orig_related.is_undefined() { Value::Null } else { orig_related };
+        let has_related = !orig_related.is_nullish();
+        let as_node = |v: &Value| -> Option<NodeId> {
+            match v {
+                Value::Obj(o) => match o.borrow().class {
+                    Class::Node(id) => Some(id),
+                    _ => None,
+                },
+                _ => None,
             }
-            if self.dom()?.nodes[cur].kind == NodeKind::Document {
-                let g = Value::Obj(self.global.clone());
-                path.push((self.global.id(), g));
+        };
+        let related_node = as_node(&orig_related);
+        // path entries: (listener key, item, shadow-adjusted target, related target, flags)
+        // flags: 1 root of closed tree, 2 slot in closed tree
+        let mut path: Vec<(usize, Value, Option<Value>, Value, u8)> = Vec::new();
+        let tkey = self.listener_key(target).unwrap_or(0);
+        let target_node = as_node(target);
+        let retarget_v = |it: &mut Interp, a: &Value, b: Option<NodeId>| -> Value {
+            match (as_node(a), b) {
+                (Some(an), Some(bn)) => match it.dom() {
+                    Ok(d) => {
+                        let r = super::shadow_dom::retarget(d, an, bn);
+                        it.wrap(r)
+                    }
+                    Err(_) => a.clone(),
+                },
+                (Some(an), None) => match it.dom() {
+                    // retargeting against the window: up to the document tree
+                    Ok(d) => {
+                        let r = super::shadow_dom::retarget(d, an, d.root);
+                        it.wrap(r)
+                    }
+                    Err(_) => a.clone(),
+                },
+                _ => a.clone(),
+            }
+        };
+        let related0 = if has_related { retarget_v(self, &orig_related, target_node) } else { Value::Null };
+        let same_related = has_related && target_node.is_some() && related_node.is_some() && as_node(&related0) == target_node && related_node != target_node;
+        if !same_related {
+            let closed_root = |it: &mut Interp, n: NodeId| -> bool { it.dom().is_ok_and(|d| d.shadow_info.get(&n).is_some_and(|i| i.closed)) };
+            let mut flags = if target_node.is_some_and(|n| closed_root(self, n)) { 1 } else { 0 };
+            path.push((tkey, target.clone(), Some(target.clone()), related0, flags));
+            if let Some(tn) = target_node {
+                let first_root = self.dom()?.root_of(tn);
+                let mut cur_target = tn;
+                let mut slottable = super::shadow_dom::is_assigned(self.dom()?, tn);
+                let mut slot_in_closed = false;
+                let mut parent = super::shadow_dom::event_parent(self.dom()?, tn, composed_flag, first_root, &ty);
+                let mut guard = 0;
+                loop {
+                    guard += 1;
+                    if guard > 100_000 {
+                        break;
+                    }
+                    let Some(p) = parent else { break };
+                    let (pkey, pval, pnode) = match p {
+                        super::shadow_dom::Parent::Node(n) => (n, self.wrap(n), Some(n)),
+                        super::shadow_dom::Parent::Window => {
+                            let main = self.main_window();
+                            (main.id(), Value::Obj(main), None)
+                        }
+                        super::shadow_dom::Parent::DocWindow(dn) => match self.dom.child_windows.get(&dn).cloned() {
+                            Some(w) => (w.id(), Value::Obj(w), None),
+                            None => break,
+                        },
+                    };
+                    if let Some(pn) = pnode {
+                        if slottable {
+                            slottable = false;
+                            let d = self.dom()?;
+                            let r = d.root_of(pn);
+                            if d.shadow_info.get(&r).is_some_and(|i| i.closed) {
+                                slot_in_closed = true;
+                            }
+                        }
+                        if super::shadow_dom::is_assigned(self.dom()?, pn) {
+                            slottable = true;
+                        }
+                    }
+                    let rel = if has_related { retarget_v(self, &orig_related, pnode) } else { Value::Null };
+                    flags = (if pnode.is_some_and(|n| closed_root(self, n)) { 1 } else { 0 }) | (if slot_in_closed { 2 } else { 0 });
+                    let in_scope = match pnode {
+                        None => true,
+                        Some(pn) => {
+                            let d = self.dom()?;
+                            let troot = d.root_of(cur_target);
+                            super::shadow_dom::is_shadow_including_inclusive_ancestor(d, troot, pn)
+                        }
+                    };
+                    if in_scope {
+                        path.push((pkey, pval, None, rel, flags));
+                    } else if pnode.is_some() && has_related && pnode == as_node(&rel) {
+                        break;
+                    } else {
+                        cur_target = pnode.unwrap();
+                        path.push((pkey, pval.clone(), Some(pval), rel, flags));
+                    }
+                    parent = match pnode {
+                        Some(pn) => super::shadow_dom::event_parent(self.dom()?, pn, composed_flag, first_root, &ty),
+                        None => None,
+                    };
+                    slot_in_closed = false;
+                }
+            } else if let Value::Obj(o) = target
+                && o.ptr_eq(&self.global)
+            {
+                // the window is the end of the path
             }
         }
-        let composed: Vec<Value> = path.iter().map(|p| p.1.clone()).collect();
-        let arr = self.new_array(composed);
-        self.define_data(ev, Key::str("__path"), arr, 0);
+        // event path for composedPath(): items and closed-tree flags
+        let items: Vec<Value> = path.iter().map(|p| p.1.clone()).collect();
+        let arr = self.new_array(items);
+        self.define_data(ev, Key::str("__path"), arr, HIDDEN);
+        let fl: Vec<Value> = path.iter().map(|p| Value::Num(p.4 as f64)).collect();
+        let fl = self.new_array(fl);
+        self.define_data(ev, Key::str("__pflags"), fl, HIDDEN);
+        // clear targets afterwards when the last real target sits in a shadow tree
+        let clear_targets = {
+            let last = path.iter().rev().find(|p| p.2.is_some());
+            match last {
+                Some(l) => {
+                    let in_shadow = |it: &mut Interp, v: &Value| -> bool {
+                        match as_node(v) {
+                            Some(n) => it.dom().is_ok_and(|d| {
+                                let r = d.root_of(n);
+                                d.is_shadow_root(r)
+                            }),
+                            None => false,
+                        }
+                    };
+                    let t = l.2.clone().unwrap();
+                    let r = l.3.clone();
+                    in_shadow(self, &t) || in_shadow(self, &r)
+                }
+                None => false,
+            }
+        };
         let cancel = |it: &mut Interp| -> bool { it.get_str(&Value::Obj(ev.clone()), "__stop").map(|v| v.truthy()).unwrap_or(false) };
+        let set_targets = |it: &mut Interp, idx: usize, path: &[(usize, Value, Option<Value>, Value, u8)]| {
+            let t = path[..=idx].iter().rev().find_map(|p| p.2.clone()).unwrap_or(Value::Null);
+            it.define_data(ev, Key::str("target"), t.clone(), ALL);
+            it.define_data(ev, Key::str("srcElement"), t, ALL);
+            if has_related {
+                it.define_data(ev, Key::str("relatedTarget"), path[idx].3.clone(), ALL);
+            }
+        };
         // capture
-        for (key, val) in path.iter().skip(1).rev() {
-            self.define_data(ev, Key::str("eventPhase"), Value::Num(1.0), ALL);
-            self.invoke_listeners(*key, val, ev, &ty, Some(true))?;
+        for idx in (0..path.len()).rev() {
             if cancel(self) {
                 break;
             }
+            let at_target = path[idx].2.is_some();
+            set_targets(self, idx, &path);
+            self.define_data(ev, Key::str("eventPhase"), Value::Num(if at_target { 2.0 } else { 1.0 }), ALL);
+            let (key, val) = (path[idx].0, path[idx].1.clone());
+            self.invoke_listeners(key, &val, ev, &ty, Some(true))?;
         }
-        if !cancel(self) {
-            self.define_data(ev, Key::str("eventPhase"), Value::Num(2.0), ALL);
-            self.invoke_listeners(path[0].0, &path[0].1, ev, &ty, Some(true))?;
-            if !self.get_str(&ev_v, "__stopi")?.truthy() {
-                self.invoke_handler_property(&path[0].1, ev, &ty)?;
-                self.invoke_listeners(path[0].0, &path[0].1, ev, &ty, Some(false))?;
+        // target and bubble
+        for idx in 0..path.len() {
+            if cancel(self) {
+                break;
             }
-        }
-        if bubbles {
-            for (key, val) in path.iter().skip(1) {
-                if cancel(self) {
-                    break;
-                }
-                self.define_data(ev, Key::str("eventPhase"), Value::Num(3.0), ALL);
-                self.invoke_handler_property(val, ev, &ty)?;
-                if self.get_str(&ev_v, "__stopi")?.truthy() {
-                    continue;
-                }
-                self.invoke_listeners(*key, val, ev, &ty, Some(false))?;
+            let at_target = path[idx].2.is_some();
+            if !at_target && !bubbles {
+                continue;
             }
+            set_targets(self, idx, &path);
+            self.define_data(ev, Key::str("eventPhase"), Value::Num(if at_target { 2.0 } else { 3.0 }), ALL);
+            let (key, val) = (path[idx].0, path[idx].1.clone());
+            self.invoke_handler_property(&val, ev, &ty)?;
+            if self.get_str(&ev_v, "__stopi")?.truthy() {
+                continue;
+            }
+            self.invoke_listeners(key, &val, ev, &ty, Some(false))?;
         }
         self.define_data(ev, Key::str("eventPhase"), Value::Num(0.0), ALL);
         self.define_data(ev, Key::str("currentTarget"), Value::Null, ALL);
+        let empty = self.new_array(Vec::new());
+        self.define_data(ev, Key::str("__path"), empty, HIDDEN);
+        if path.is_empty() {
+            self.define_data(ev, Key::str("target"), target.clone(), ALL);
+            self.define_data(ev, Key::str("srcElement"), target.clone(), ALL);
+        }
+        if clear_targets {
+            self.define_data(ev, Key::str("target"), Value::Null, ALL);
+            self.define_data(ev, Key::str("srcElement"), Value::Null, ALL);
+            if has_related {
+                self.define_data(ev, Key::str("relatedTarget"), Value::Null, ALL);
+            }
+        }
         let prevented = self.get_str(&ev_v, "defaultPrevented")?.truthy();
         Ok(!prevented)
     }
@@ -486,6 +633,7 @@ impl Interp {
     }
 
     pub fn note_children(&mut self, parent: NodeId, added: Vec<NodeId>, removed: Vec<NodeId>) {
+        self.slots_maybe_changed();
         let obs = self.observers_for(parent, 0, None);
         if obs.is_empty() {
             return;
@@ -501,6 +649,9 @@ impl Interp {
     }
 
     pub fn note_attr(&mut self, id: NodeId, name: &str, old: Option<String>) {
+        if name == "slot" || name == "name" {
+            self.slots_maybe_changed();
+        }
         let obs = self.observers_for(id, 1, Some(name));
         if obs.is_empty() {
             return;
@@ -646,7 +797,7 @@ fn default_passive_target(it: &mut Interp, v: &Value) -> bool {
         _ => return false,
     };
     let Some(d) = it.doc() else { return false };
-    id == d.root || matches!(d.nodes[id].tag(), Some("html") | Some("body")) && d.is_connected(id)
+    id == d.root || matches!(d.nodes[id].tag(), Some("html") | Some("body")) && d.in_main_document(id)
 }
 
 fn add_listener(it: &mut Interp, c: &Call) -> Res {

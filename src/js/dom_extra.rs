@@ -2178,65 +2178,6 @@ fn canvas_context(it: &mut Interp, id: NodeId) -> Value {
 // ---------------------------------------------------------------------------
 
 fn setup_custom_elements(it: &mut Interp) {
-    let ce = it.new_object();
-    let g = it.global.clone();
-    it.define_data(&g, Key::str("customElements"), Value::Obj(ce.clone()), HIDDEN);
-    it.def_method(&ce, "define", 2, |it, c| {
-        let name = it.arg_str(c, 0)?.to_ascii_lowercase();
-        let Value::Obj(ctor) = c.arg(1) else { return it.type_error("The constructor is not a constructor") };
-        if !name.contains('-') {
-            return Err(it.error_ctl("DOM:SyntaxError", &format!("'{name}' is not a valid custom element name")));
-        }
-        if it.custom_elements.iter().any(|(n, _)| *n == name) {
-            return Err(it.error_ctl("NotSupportedError", &format!("the name \"{name}\" has already been used with this registry")));
-        }
-        it.custom_elements.push((name.clone(), ctor.clone()));
-        // upgrade existing elements of the document, shadow trees included
-        if let Ok(d) = it.dom() {
-            let mut found = Vec::new();
-            let mut st = vec![d.root];
-            while let Some(n) = st.pop() {
-                if d.nodes[n].tag() == Some(name.as_str()) {
-                    found.push(n);
-                }
-                st.extend(d.nodes[n].children.iter().rev().copied());
-                if let Some(&sr) = d.shadow_roots.get(&n) {
-                    st.push(sr);
-                }
-            }
-            for n in found {
-                if it.upgraded.contains(&n) {
-                    continue;
-                }
-                it.upgrade_element(n, &ctor);
-                let w = it.wrap(n);
-                if let Ok(cb) = it.get_str(&w, "connectedCallback") {
-                    if cb.as_obj().is_some_and(|o| o.is_callable()) {
-                        if let Err(Ctl::Throw(e)) = it.call(&cb, w, &[]) {
-                            it.report_error(&e);
-                        }
-                    }
-                }
-            }
-        }
-        // settle whenDefined promises
-        let waiting: Vec<Obj> = {
-            let mut out = Vec::new();
-            it.when_defined.retain(|(n, p)| {
-                if *n == name {
-                    out.push(p.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            out
-        };
-        for p in waiting {
-            it.resolve_promise(&p, Value::Obj(ctor.clone()))?;
-        }
-        Ok(Value::Undefined)
-    });
     // DOMParser: a separate document (XML types are parsed with the HTML parser)
     let g = it.global.clone();
     let f = it.new_native("__parseDocument", 2, |it, c| {
@@ -2305,20 +2246,7 @@ fn setup_custom_elements(it: &mut Interp) {
         Ok(Value::Undefined)
     });
     it.define_data(&g, Key::str("__setAdoptedCss"), Value::Obj(f), HIDDEN);
-    it.def_method(&ce, "get", 1, |it, c| {
-        let name = it.arg_str(c, 0)?.to_ascii_lowercase();
-        Ok(it.custom_elements.iter().find(|(n, _)| *n == name).map_or(Value::Undefined, |(_, o)| Value::Obj(o.clone())))
-    });
-    it.def_method(&ce, "whenDefined", 1, |it, c| {
-        let name = it.arg_str(c, 0)?.to_ascii_lowercase();
-        if let Some(ctor) = it.custom_elements.iter().find(|(n, _)| *n == name).map(|(_, o)| o.clone()) {
-            return Ok(Value::Obj(it.promise_resolved(Value::Obj(ctor))?));
-        }
-        let p = it.new_promise();
-        it.when_defined.push((name, p.clone()));
-        Ok(Value::Obj(p))
-    });
-    it.def_method(&ce, "upgrade", 1, |_, _| Ok(Value::Undefined));
+
 }
 
 #[allow(dead_code)]

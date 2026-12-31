@@ -508,7 +508,7 @@ impl<F: Fetcher + 'static, T: FontMetrics + GlyphSource> View<F, T> {
     fn scroll_to_fragment(&mut self, frag: &str) {
         let Some(page) = self.page.as_mut() else { return };
         let d = &page.document;
-        let target = d.nodes.iter().enumerate().find(|(id, n)| d.is_connected(*id) && (n.attribute("id") == Some(frag) || (n.tag() == Some("a") && n.attribute("name") == Some(frag)))).map(|(id, _)| id);
+        let target = d.nodes.iter().enumerate().find(|(id, n)| d.in_main_document(*id) && (n.attribute("id") == Some(frag) || (n.tag() == Some("a") && n.attribute("name") == Some(frag)))).map(|(id, _)| id);
         let mut ui = d.ui.get();
         ui.target = target;
         d.ui.set(ui);

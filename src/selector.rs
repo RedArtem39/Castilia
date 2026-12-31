@@ -76,6 +76,14 @@ pub enum Pseudo {
     FocusVisible,
     Target,
     PlaceholderShown,
+    /// `:host` / `:host(<compound>)`: only the featureless shadow host of the rule's tree.
+    Host(Option<alloc::boxed::Box<Compound>>),
+    /// `:host-context(<compound>)`: the host when it or a shadow-including ancestor matches.
+    HostContext(alloc::boxed::Box<Compound>),
+    /// `:defined`: every element but an autonomous custom element that is not (yet) upgraded.
+    Defined,
+    /// `:state(x)`: custom state set through `ElementInternals.states`.
+    State(String),
     /// Dynamic state we never match (`:visited`, `:fullscreen`, ...).
     Never,
 }
@@ -96,6 +104,23 @@ pub struct Complex {
     pub combs: Vec<Comb>,
     pub specificity: u32,
     pub pseudo_element: Option<PseudoElement>,
+    /// `::slotted(<compound>)`: the subject is a node assigned to a slot that the compounds match.
+    pub slotted: Option<alloc::boxed::Box<Compound>>,
+    /// `::part(a b)`: the subject is an element of a shadow tree whose host the compounds match.
+    pub part: Vec<String>,
+}
+
+/// Where a selector is matched: a rule of a shadow tree sees its host only as the featureless
+/// `:host`, and the shadow root's children lead up to that host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ctx {
+    pub host: Option<NodeId>,
+    pub root: Option<NodeId>,
+}
+
+enum Extra {
+    Slotted(Compound),
+    Part(Vec<String>),
 }
 
 pub fn spec(a: u32, b: u32, c: u32) -> u32 {
@@ -239,13 +264,21 @@ fn parse_complex(p: &mut Parser) -> Option<Complex> {
     let mut combs = Vec::new();
     let mut specificity = 0;
     let mut pseudo_element = None;
+    let mut slotted = None;
+    let mut part = Vec::new();
     p.skip_ws();
     loop {
-        let (compound, pe, spec_add) = parse_compound(p)?;
+        let (compound, pe, spec_add, extra) = parse_compound(p)?;
         specificity += spec_add;
         compounds.push(compound);
         if pe.is_some() {
             pseudo_element = pe;
+        }
+        let had_extra = extra.is_some();
+        match extra {
+            Some(Extra::Slotted(c)) => slotted = Some(alloc::boxed::Box::new(c)),
+            Some(Extra::Part(names)) => part = names,
+            None => {}
         }
         let had_ws = p.skip_ws();
         match p.peek() {
@@ -265,16 +298,17 @@ fn parse_complex(p: &mut Parser) -> Option<Complex> {
             Some(_) if had_ws => combs.push(Comb::Descendant),
             Some(_) => return None,
         }
-        if pseudo_element.is_some() {
+        if pseudo_element.is_some() || had_extra || slotted.is_some() || !part.is_empty() {
             return None;
         }
         p.skip_ws();
     }
-    Some(Complex { compounds, combs, specificity, pseudo_element })
+    Some(Complex { compounds, combs, specificity, pseudo_element, slotted, part })
 }
 
-fn parse_compound(p: &mut Parser) -> Option<(Compound, Option<PseudoElement>, u32)> {
+fn parse_compound(p: &mut Parser) -> Option<(Compound, Option<PseudoElement>, u32, Option<Extra>)> {
     let mut c = Compound::default();
+    let mut extra: Option<Extra> = None;
     let mut pe = None;
     let mut specificity = 0;
     let mut any = false;
@@ -362,6 +396,41 @@ fn parse_compound(p: &mut Parser) -> Option<(Compound, Option<PseudoElement>, u3
                 p.bump();
                 let double = p.eat(':');
                 let name = p.ident()?.to_ascii_lowercase();
+                if double && (name == "slotted" || name == "part") {
+                    // ::slotted(<compound>) / ::part(<ident>+), optionally followed by ::before etc.
+                    if extra.is_some() || pe.is_some() || !p.eat('(') {
+                        return None;
+                    }
+                    p.skip_ws();
+                    if name == "slotted" {
+                        let (inner, ipe, ispec, iextra) = parse_compound(p)?;
+                        if ipe.is_some() || iextra.is_some() {
+                            return None;
+                        }
+                        specificity += spec(0, 0, 1) + ispec;
+                        extra = Some(Extra::Slotted(inner));
+                    } else {
+                        let mut names = Vec::new();
+                        while let Some(n) = p.ident() {
+                            names.push(n);
+                            p.skip_ws();
+                        }
+                        if names.is_empty() {
+                            return None;
+                        }
+                        specificity += spec(0, 0, 1);
+                        extra = Some(Extra::Part(names));
+                    }
+                    p.skip_ws();
+                    if !p.eat(')') {
+                        return None;
+                    }
+                    any = true;
+                    continue;
+                }
+                if extra.is_some() && !double && !matches!(name.as_str(), "hover" | "focus" | "active" | "focus-visible" | "state") {
+                    return None;
+                }
                 if double || matches!(name.as_str(), "before" | "after" | "first-line" | "first-letter") {
                     if (name.starts_with("-moz-") || name.starts_with("-ms-")) && name != "-moz-placeholder" {
                         return None;
@@ -401,7 +470,7 @@ fn parse_compound(p: &mut Parser) -> Option<(Compound, Option<PseudoElement>, u3
         }
         any = true;
     }
-    if any { Some((c, pe, specificity)) } else { None }
+    if any { Some((c, pe, specificity, extra)) } else { None }
 }
 
 impl Parser<'_> {
@@ -536,7 +605,22 @@ fn parse_pseudo_class(p: &mut Parser, name: &str) -> Option<(Pseudo, u32)> {
                 let v = p.s[start..p.pos].trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
                 (Pseudo::Lang(v), class)
             }
-            "dir" | "host" | "host-context" | "state" | "current" | "past" | "future" => {
+            "host" | "host-context" => {
+                p.skip_ws();
+                let (inner, ipe, ispec, iextra) = parse_compound(p)?;
+                if ipe.is_some() || iextra.is_some() {
+                    return None;
+                }
+                let inner = alloc::boxed::Box::new(inner);
+                p.skip_ws();
+                if name == "host" { (Pseudo::Host(Some(inner)), class + ispec) } else { (Pseudo::HostContext(inner), class + ispec) }
+            }
+            "state" => {
+                p.skip_ws();
+                let n = p.ident()?;
+                (Pseudo::State(n), class)
+            }
+            "dir" | "current" | "past" | "future" => {
                 let mut depth = 1;
                 while let Some(c) = p.bump() {
                     if c == '(' {
@@ -581,11 +665,13 @@ fn parse_pseudo_class(p: &mut Parser, name: &str) -> Option<(Pseudo, u32)> {
         "focus-visible" => Pseudo::FocusVisible,
         "target" => Pseudo::Target,
         "placeholder-shown" => Pseudo::PlaceholderShown,
+        "host" => Pseudo::Host(None),
+        "defined" => Pseudo::Defined,
         "visited"
         | "target-within" | "read-only" | "read-write" | "valid" | "invalid"
         | "in-range" | "out-of-range" | "indeterminate" | "default" | "fullscreen" | "modal"
-        | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "defined" | "popover-open"
-        | "open" | "paused" | "playing" | "local-link" | "blank" | "host" | "first" | "left" | "right"
+        | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "popover-open"
+        | "open" | "paused" | "playing" | "local-link" | "blank" | "first" | "left" | "right"
         | "future" | "past" | "current" | "picture-in-picture" | "buffering" | "muted" | "stalled"
         | "seeking" | "volume-locked" | "-webkit-full-screen" => Pseudo::Never,
         _ => return None,
@@ -642,10 +728,46 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
     diff % a == 0 && diff / a >= 0
 }
 
-fn pseudo_matches(doc: &Document, node: NodeId, pseudo: &Pseudo) -> bool {
+/// The shadow host whose shadow root is `root`, if `root` is one.
+pub fn host_of_root(doc: &Document, root: NodeId) -> Option<NodeId> {
+    doc.shadow_host.get(&root).copied()
+}
+
+/// Parent for selector matching: inside a rule's shadow tree the shadow root leads to its host.
+fn sel_parent(doc: &Document, node: NodeId, ctx: Ctx) -> Option<NodeId> {
+    if ctx.host == Some(node) {
+        return None;
+    }
+    let p = doc.nodes[node].parent?;
+    if ctx.root == Some(p) {
+        return ctx.host;
+    }
+    Some(p)
+}
+
+fn pseudo_matches(doc: &Document, node: NodeId, pseudo: &Pseudo, ctx: Ctx) -> bool {
     let n = &doc.nodes[node];
     match pseudo {
         Pseudo::Never => false,
+        Pseudo::Host(arg) => ctx.host == Some(node) && arg.as_ref().is_none_or(|c| matches_compound_in(doc, node, c, Ctx::default())),
+        Pseudo::HostContext(arg) => {
+            if ctx.host != Some(node) {
+                return false;
+            }
+            let mut cur = Some(node);
+            while let Some(id) = cur {
+                if matches_compound_in(doc, id, arg, Ctx::default()) {
+                    return true;
+                }
+                cur = match doc.nodes[id].parent {
+                    Some(p) => Some(p),
+                    None => host_of_root(doc, id),
+                };
+            }
+            false
+        }
+        Pseudo::Defined => !doc.undefined.contains(&node),
+        Pseudo::State(name) => doc.custom_states.get(&node).is_some_and(|v| v.iter().any(|s| s == name)),
         Pseudo::Hover => doc.ui.get().hover.is_some_and(|h| doc.is_inclusive_ancestor(node, h)),
         Pseudo::Active => doc.ui.get().active.is_some_and(|h| doc.is_inclusive_ancestor(node, h)),
         Pseudo::Focus => doc.ui.get().focus == Some(node),
@@ -684,8 +806,8 @@ fn pseudo_matches(doc: &Document, node: NodeId, pseudo: &Pseudo) -> bool {
             };
             nth_matches(*a, *b, pos as i32 + 1)
         }
-        Pseudo::Not(list) => !list.iter().any(|c| matches_complex(doc, node, c)),
-        Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|c| matches_complex(doc, node, c)),
+        Pseudo::Not(list) => !list.iter().any(|c| matches_complex_in(doc, node, c, ctx)),
+        Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|c| matches_complex_in(doc, node, c, ctx)),
         Pseudo::Has(rels) => rels.iter().any(|(comb, complex)| has_match(doc, node, *comb, complex)),
         Pseudo::Empty => n.children.iter().all(|&c| match &doc.nodes[c].kind {
             NodeKind::Text(t) => t.is_empty(),
@@ -777,6 +899,28 @@ fn has_match(doc: &Document, scope: NodeId, comb: Comb, complex: &Complex) -> bo
 }
 
 pub fn matches_compound(doc: &Document, node: NodeId, c: &Compound) -> bool {
+    matches_compound_in(doc, node, c, Ctx::default())
+}
+
+fn is_host_pseudo(p: &Pseudo) -> bool {
+    match p {
+        Pseudo::Host(_) | Pseudo::HostContext(_) => true,
+        Pseudo::Is(l) | Pseudo::Where(l) => l.iter().any(|c| c.compounds.len() == 1 && c.compounds[0].pseudos.iter().any(is_host_pseudo)),
+        _ => false,
+    }
+}
+
+pub fn matches_compound_in(doc: &Document, node: NodeId, c: &Compound, ctx: Ctx) -> bool {
+    if ctx.host == Some(node) {
+        // the featureless host: only :host, :host(), :host-context() (also inside :is/:where/:not)
+        if c.id.is_some() || !c.classes.is_empty() || !c.attrs.is_empty() || c.tag.is_some() || c.pseudos.is_empty() {
+            return false;
+        }
+        if !c.pseudos.iter().any(is_host_pseudo) && !c.pseudos.iter().all(|p| matches!(p, Pseudo::Not(_))) {
+            return false;
+        }
+        return c.pseudos.iter().all(|p| pseudo_matches(doc, node, p, ctx));
+    }
     let n = &doc.nodes[node];
     let NodeKind::Element { tag, .. } = &n.kind else {
         return false;
@@ -799,10 +943,17 @@ pub fn matches_compound(doc: &Document, node: NodeId, c: &Compound) -> bool {
             return false;
         }
     }
-    c.attrs.iter().all(|a| attr_matches(doc, node, a)) && c.pseudos.iter().all(|p| pseudo_matches(doc, node, p))
+    c.attrs.iter().all(|a| attr_matches(doc, node, a)) && c.pseudos.iter().all(|p| pseudo_matches(doc, node, p, ctx))
 }
 
 fn prev_element(doc: &Document, node: NodeId) -> Option<NodeId> {
+    prev_element_in(doc, node, Ctx::default())
+}
+
+fn prev_element_in(doc: &Document, node: NodeId, ctx: Ctx) -> Option<NodeId> {
+    if ctx.host == Some(node) {
+        return None;
+    }
     let parent = doc.nodes[node].parent?;
     let mut prev = None;
     for &c in &doc.nodes[parent].children {
@@ -819,7 +970,11 @@ fn prev_element(doc: &Document, node: NodeId) -> Option<NodeId> {
 /// Match `complex.compounds[..=index]` ending at `node`. With a `scope`, the leftmost
 /// compound must also stand in the given relation to the scope element (`:has`).
 fn match_chain(doc: &Document, node: NodeId, complex: &Complex, index: usize, scope: Option<(NodeId, Comb)>) -> bool {
-    if !matches_compound(doc, node, &complex.compounds[index]) {
+    match_chain_in(doc, node, complex, index, scope, Ctx::default())
+}
+
+fn match_chain_in(doc: &Document, node: NodeId, complex: &Complex, index: usize, scope: Option<(NodeId, Comb)>, ctx: Ctx) -> bool {
+    if !matches_compound_in(doc, node, &complex.compounds[index], ctx) {
         return false;
     }
     if index == 0 {
@@ -850,27 +1005,25 @@ fn match_chain(doc: &Document, node: NodeId, complex: &Complex, index: usize, sc
         };
     }
     match complex.combs[index - 1] {
-        Comb::Child => doc.nodes[node]
-            .parent
-            .is_some_and(|p| match_chain(doc, p, complex, index - 1, scope)),
+        Comb::Child => sel_parent(doc, node, ctx).is_some_and(|p| match_chain_in(doc, p, complex, index - 1, scope, ctx)),
         Comb::Descendant => {
-            let mut cur = doc.nodes[node].parent;
+            let mut cur = sel_parent(doc, node, ctx);
             while let Some(id) = cur {
-                if match_chain(doc, id, complex, index - 1, scope) {
+                if match_chain_in(doc, id, complex, index - 1, scope, ctx) {
                     return true;
                 }
-                cur = doc.nodes[id].parent;
+                cur = sel_parent(doc, id, ctx);
             }
             false
         }
-        Comb::Adjacent => prev_element(doc, node).is_some_and(|p| match_chain(doc, p, complex, index - 1, scope)),
+        Comb::Adjacent => prev_element_in(doc, node, ctx).is_some_and(|p| match_chain_in(doc, p, complex, index - 1, scope, ctx)),
         Comb::Sibling => {
-            let mut cur = prev_element(doc, node);
+            let mut cur = prev_element_in(doc, node, ctx);
             while let Some(id) = cur {
-                if match_chain(doc, id, complex, index - 1, scope) {
+                if match_chain_in(doc, id, complex, index - 1, scope, ctx) {
                     return true;
                 }
-                cur = prev_element(doc, id);
+                cur = prev_element_in(doc, id, ctx);
             }
             false
         }
@@ -878,7 +1031,17 @@ fn match_chain(doc: &Document, node: NodeId, complex: &Complex, index: usize, sc
 }
 
 pub fn matches_complex(doc: &Document, node: NodeId, complex: &Complex) -> bool {
-    complex.pseudo_element.is_none() && match_chain(doc, node, complex, complex.compounds.len() - 1, None)
+    complex.pseudo_element.is_none() && complex.slotted.is_none() && complex.part.is_empty() && match_chain(doc, node, complex, complex.compounds.len() - 1, None)
+}
+
+/// Match ignoring `::slotted`/`::part`/pseudo-elements, in a shadow tree context.
+pub fn matches_complex_in(doc: &Document, node: NodeId, complex: &Complex, ctx: Ctx) -> bool {
+    complex.pseudo_element.is_none() && complex.slotted.is_none() && complex.part.is_empty() && match_chain_in(doc, node, complex, complex.compounds.len() - 1, None, ctx)
+}
+
+/// The compound chain only (the caller handles pseudo-elements, `::slotted` and `::part`).
+pub fn matches_chain_in(doc: &Document, node: NodeId, complex: &Complex, ctx: Ctx) -> bool {
+    match_chain_in(doc, node, complex, complex.compounds.len() - 1, None, ctx)
 }
 
 /// Like `matches_complex` but ignores a trailing pseudo-element (used when styling `::before`).

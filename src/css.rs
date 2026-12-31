@@ -718,6 +718,8 @@ pub struct Rule {
     pub media: Option<Rc<MediaChain>>,
     /// True when an enclosing `@container` rule must be checked per element.
     pub has_container: bool,
+    /// The shadow root whose styles this rule comes from (`None`: the document).
+    pub scope: Option<usize>,
 }
 
 /// A downloadable font declared with `@font-face`.
@@ -1148,6 +1150,7 @@ fn parse_style_rule(prelude: &str, body: &str, sheet: &mut StyleSheet, origin: u
             layer,
             media: media.clone(),
             has_container: MediaChain::has_container(media),
+            scope: None,
         });
     }
     // CSS nesting: `&` stands for `:is(parent)`.
@@ -1615,12 +1618,19 @@ struct RuleIndex {
     by_class: BTreeMap<String, Vec<u32>>,
     by_tag: BTreeMap<String, Vec<u32>>,
     universal: Vec<u32>,
+    /// `::slotted()` and `::part()` rules (their subject is not the last compound).
+    special: Vec<u32>,
 }
+
+/// Scope key of document-level rules.
+const DOC_SCOPE: usize = usize::MAX;
 
 /// Rules from all sheets that apply at a given viewport, ready for lookup.
 pub struct ActiveRules<'a> {
     rules: Vec<&'a Rule>,
     index: RuleIndex,
+    /// Indexes of shadow tree rules, by shadow root.
+    scoped: BTreeMap<usize, RuleIndex>,
     feature_values: Vec<&'a (String, String, String, Vec<u32>)>,
 }
 
@@ -1638,10 +1648,17 @@ impl<'a> ActiveRules<'a> {
             }
         }
         let mut index = RuleIndex::default();
+        let mut scoped: BTreeMap<usize, RuleIndex> = BTreeMap::new();
         for (i, rule) in rules.iter().enumerate() {
             let last = rule.selector.compounds.last().expect("selector has a compound");
             let i = i as u32;
-            if let Some(id) = &last.id {
+            let index = match rule.scope {
+                Some(r) => scoped.entry(r).or_default(),
+                None => &mut index,
+            };
+            if rule.selector.slotted.is_some() || !rule.selector.part.is_empty() {
+                index.special.push(i);
+            } else if let Some(id) = &last.id {
                 index.by_id.entry(id.clone()).or_default().push(i);
             } else if let Some(class) = last.classes.first() {
                 index.by_class.entry(class.clone()).or_default().push(i);
@@ -1652,26 +1669,34 @@ impl<'a> ActiveRules<'a> {
             }
         }
         let feature_values = sheets.iter().flat_map(|s| s.font_feature_values.iter()).collect();
-        Self { rules, index, feature_values }
+        Self { rules, index, scoped, feature_values }
+    }
+
+    fn index_for(&self, scope: usize) -> Option<&RuleIndex> {
+        if scope == DOC_SCOPE { Some(&self.index) } else { self.scoped.get(&scope) }
     }
 
     fn candidates(&self, doc: &Document, node: NodeId) -> Vec<u32> {
+        self.candidates_in(&self.index, doc, node)
+    }
+
+    fn candidates_in(&self, index: &RuleIndex, doc: &Document, node: NodeId) -> Vec<u32> {
         let n = &doc.nodes[node];
-        let mut out: Vec<u32> = self.index.universal.clone();
+        let mut out: Vec<u32> = index.universal.clone();
         if let Some(id) = n.attribute("id")
-            && let Some(v) = self.index.by_id.get(id)
+            && let Some(v) = index.by_id.get(id)
         {
             out.extend_from_slice(v);
         }
         if let Some(classes) = n.attribute("class") {
             for c in classes.split_ascii_whitespace() {
-                if let Some(v) = self.index.by_class.get(c) {
+                if let Some(v) = index.by_class.get(c) {
                     out.extend_from_slice(v);
                 }
             }
         }
         if let Some(tag) = n.tag()
-            && let Some(v) = self.index.by_tag.get(tag)
+            && let Some(v) = index.by_tag.get(tag)
         {
             out.extend_from_slice(v);
         }
@@ -1679,9 +1704,22 @@ impl<'a> ActiveRules<'a> {
     }
 }
 
-type Cascaded<'a> = Vec<((u8, u32, u32, usize, usize), &'a Declaration)>;
+type Key = (u8, u8, u8, u32, u32, usize, usize);
+type Cascaded<'a> = Vec<(Key, &'a Declaration)>;
 
-fn cascade_key(important: bool, origin: u8, layer: u16, specificity: u32, order: usize, index: usize) -> (u8, u32, u32, usize, usize) {
+fn cascade_key(important: bool, origin: u8, layer: u16, specificity: u32, order: usize, index: usize) -> Key {
+    cascade_key_ctx(important, origin, layer, specificity, order, index, 0)
+}
+
+/// `depth` counts the shadow boundaries above the rule's tree: for normal declarations the outer
+/// tree wins, for `!important` ones the inner tree (CSS Cascade "context" step).
+fn cascade_key_ctx(important: bool, origin: u8, layer: u16, specificity: u32, order: usize, index: usize, depth: u8) -> Key {
+    let class: u8 = match origin {
+        0 => 0,
+        2 => 1,
+        _ => 2,
+    };
+    let (class, ctx) = if important { (2 - class, depth) } else { (class, 255 - depth) };
     // Author unlayered > author layered > hints > UA; reversed for !important.
     let rank: u32 = match origin {
         0 => 0,
@@ -1695,7 +1733,7 @@ fn cascade_key(important: bool, origin: u8, layer: u16, specificity: u32, order:
         }
     };
     let rank = if important { 100_000 - rank } else { rank };
-    (important as u8, rank, specificity, order, index)
+    (important as u8, class, ctx, rank, specificity, order, index)
 }
 
 /// Computed styles for the whole document, indexed by node id. Only nodes in the rendered tree
@@ -1883,31 +1921,80 @@ fn compute_element(
     for (i, d) in hints.iter().enumerate() {
         main.push((cascade_key(false, 2, 0, 0, 0, i), d));
     }
-    for r in active.candidates(doc, id) {
-        let rule = active.rules[r as usize];
-        if !selector::matches_complex_ignoring_pseudo_element(doc, id, &rule.selector) {
-            continue;
+    let m = doc.light.as_deref().unwrap_or(doc);
+    let own_depth;
+    if m.shadow_roots.is_empty() && active.scoped.is_empty() {
+        own_depth = 0;
+        for r in active.candidates(doc, id) {
+            let rule = active.rules[r as usize];
+            if rule.selector.slotted.is_some() || !rule.selector.part.is_empty() || !selector::matches_chain_in(doc, id, &rule.selector, selector::Ctx::default()) {
+                continue;
+            }
+            push_rule(rule, 0, doc, id, ancestors, containers, &mut main, &mut before, &mut after, &mut placeholder);
         }
-        if rule.has_container && !container_ok(&rule.media, doc, id, ancestors, containers) {
-            continue;
+    } else {
+        let own = scope_key(m, id);
+        own_depth = scope_depth(m, own);
+        // (scope, role): 0 own tree, 1 as the featureless host, 2 slotted into a slot, 3 ::part of a host
+        let mut roles: Vec<(usize, u8, NodeId)> = Vec::new();
+        if let Some(own) = own {
+            roles.push((own, 0, id));
         }
-        let target = match rule.selector.pseudo_element {
-            None => &mut main,
-            Some(PseudoElement::Before) => &mut before,
-            Some(PseudoElement::After) => &mut after,
-            Some(PseudoElement::Placeholder) => &mut placeholder,
-            Some(_) => continue,
-        };
-        for (i, d) in rule.declarations.iter().enumerate() {
-            target.push((
-                cascade_key(d.important, rule.origin, rule.layer, rule.selector.specificity, rule.order, i),
-                d,
-            ));
+        if let Some(&sr) = m.shadow_roots.get(&id) {
+            roles.push((sr, 1, id));
+        }
+        let mut slot = crate::shadow::find_slot(m, id);
+        let mut guard = 0;
+        while let Some(s) = slot {
+            let r = m.root_of(s);
+            if m.is_shadow_root(r) {
+                roles.push((r, 2, s));
+            }
+            slot = crate::shadow::find_slot(m, s);
+            guard += 1;
+            if guard > 32 {
+                break;
+            }
+        }
+        if let Some(parts) = m.nodes[id].attribute("part") {
+            let _ = parts;
+            let r = m.root_of(id);
+            if let Some(&h) = m.shadow_host.get(&r)
+                && let Some(k) = scope_key(m, h)
+            {
+                roles.push((k, 3, h));
+            }
+        }
+        for (scope, role, anchor) in roles {
+            let Some(index) = active.index_for(scope) else { continue };
+            let ctx = if scope == DOC_SCOPE { selector::Ctx::default() } else { selector::Ctx { host: m.shadow_host.get(&scope).copied(), root: Some(scope) } };
+            let depth = scope_depth(m, Some(scope));
+            let list: Vec<u32> = match role {
+                0 => active.candidates_in(index, m, id),
+                1 => index.universal.clone(),
+                _ => index.special.clone(),
+            };
+            for r in list {
+                let rule = active.rules[r as usize];
+                let sel = &rule.selector;
+                let ok = match role {
+                    0 | 1 => sel.slotted.is_none() && sel.part.is_empty() && selector::matches_chain_in(m, anchor, sel, ctx),
+                    2 => sel.slotted.as_ref().is_some_and(|c| selector::matches_compound(m, id, c)) && selector::matches_chain_in(m, anchor, sel, ctx),
+                    _ => {
+                        !sel.part.is_empty()
+                            && m.nodes[id].attribute("part").is_some_and(|p| sel.part.iter().all(|n| p.split_ascii_whitespace().any(|t| t == n)))
+                            && selector::matches_chain_in(m, anchor, sel, ctx)
+                    }
+                };
+                if ok {
+                    push_rule(rule, depth, doc, id, ancestors, containers, &mut main, &mut before, &mut after, &mut placeholder);
+                }
+            }
         }
     }
     let inline = node.attribute("style").map(parse_declarations).unwrap_or_default();
     for (i, d) in inline.iter().enumerate() {
-        main.push((cascade_key(d.important, 1, u16::MAX, u32::MAX, usize::MAX - 1, i), d));
+        main.push((cascade_key_ctx(d.important, 1, u16::MAX, u32::MAX, usize::MAX - 1, i, own_depth), d));
     }
     main.sort_by_key(|e| e.0);
     let mut style = build_style(parent, &main, vp, root_font, node.tag(), false);
@@ -1931,6 +2018,79 @@ fn compute_element(
     let b = make_pseudo(before, true);
     let a = make_pseudo(after, false);
     (style, b, a)
+}
+
+/// The tree scope of `node` as a rule index key (`None`: not in the document or a shadow tree).
+fn scope_key(m: &Document, node: NodeId) -> Option<usize> {
+    let r = m.root_of(node);
+    if r == m.root {
+        Some(DOC_SCOPE)
+    } else if m.is_shadow_root(r) {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+fn scope_depth(m: &Document, scope: Option<usize>) -> u8 {
+    let mut depth = 0u8;
+    let mut cur = scope;
+    while let Some(r) = cur {
+        if r == DOC_SCOPE {
+            break;
+        }
+        let Some(&h) = m.shadow_host.get(&r) else { break };
+        depth = depth.saturating_add(1);
+        if depth > 100 {
+            break;
+        }
+        cur = scope_key(m, h);
+    }
+    depth
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_rule<'a>(
+    rule: &'a Rule,
+    depth: u8,
+    doc: &Document,
+    id: NodeId,
+    ancestors: &Styles,
+    containers: &BTreeMap<NodeId, (f32, f32)>,
+    main: &mut Cascaded<'a>,
+    before: &mut Cascaded<'a>,
+    after: &mut Cascaded<'a>,
+    placeholder: &mut Cascaded<'a>,
+) {
+    if rule.has_container && !container_ok(&rule.media, doc, id, ancestors, containers) {
+        return;
+    }
+    let target = match rule.selector.pseudo_element {
+        None => main,
+        Some(PseudoElement::Before) => before,
+        Some(PseudoElement::After) => after,
+        Some(PseudoElement::Placeholder) => placeholder,
+        Some(_) => return,
+    };
+    for (i, d) in rule.declarations.iter().enumerate() {
+        target.push((cascade_key_ctx(d.important, rule.origin, rule.layer, rule.selector.specificity, rule.order, i, depth), d));
+    }
+}
+
+/// The document sheet plus the sheets of shadow trees, whose rules only apply inside their tree.
+pub fn with_scoped(base: &StyleSheet, scoped: &[(usize, String)]) -> StyleSheet {
+    let mut out = base.clone();
+    for (root, text) in scoped {
+        let sheet = parse(text);
+        let offset = out.rules.len();
+        for mut r in sheet.rules {
+            r.scope = Some(*root);
+            r.order += offset;
+            out.rules.push(r);
+        }
+        out.has_container |= sheet.has_container;
+    }
+    out
 }
 
 fn build_style(parent: Option<&Style>, decls: &Cascaded, vp: Viewport, root_font: f32, tag: Option<&str>, pseudo: bool) -> Style {

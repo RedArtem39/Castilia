@@ -154,7 +154,7 @@ impl Page {
         page.runtime.interp.pinned_nodes = scripts.clone();
         for id in scripts.into_iter().take(config.max_scripts) {
             // ids of collected nodes are reused: make sure this is still the script we listed
-            if !page.document.is_connected(id) || page.document.nodes[id].tag() != Some("script") {
+            if !page.document.in_main_document(id) || page.document.nodes[id].tag() != Some("script") {
                 continue;
             }
             let node = &page.document.nodes[id];
@@ -374,7 +374,7 @@ impl Page {
     }
 
     pub fn dispatch(&mut self, node: NodeId, event: &str) -> Result<usize, String> {
-        if !self.document.is_connected(node) {
+        if !self.document.in_main_document(node) {
             return Err(String::from("event target is not connected"));
         }
         self.sync_layout();
@@ -421,7 +421,7 @@ impl Page {
     /// Returns whether a listener called `preventDefault()`.
     #[allow(clippy::too_many_arguments)]
     pub fn pointer_event(&mut self, node: NodeId, ty: &str, x: f32, y: f32, button: u8, buttons: u8, detail: u32, mods: [bool; 4]) -> Result<bool, String> {
-        if !self.document.is_connected(node) {
+        if !self.document.in_main_document(node) {
             return Ok(false);
         }
         self.sync_layout();
@@ -640,11 +640,16 @@ impl Page {
             self.document.ui.set(ui);
         }
         let composed = crate::shadow::compose(&self.document);
-        let (doc, extra) = match &composed {
-            Some(c) => (&c.doc, c.css.as_str()),
-            None => (&self.document, ""),
+        let doc = match &composed {
+            Some(c) => &c.doc,
+            None => &self.document,
         };
-        let sheet = self.stylesheet_with(extra);
+        let mut sheet = self.stylesheet_with("");
+        if let Some(c) = &composed
+            && !c.scoped.is_empty()
+        {
+            sheet = Rc::new(crate::css::with_scoped(&sheet, &c.scoped));
+        }
         let list = if self.image_sizes.is_empty() {
             render_document(doc, &sheet, viewport, fonts)
         } else {

@@ -8,6 +8,9 @@ pub mod dom_extra;
 pub mod dom_setup;
 pub mod domgc;
 pub mod events;
+pub mod iframe;
+pub mod custom_elements;
+pub mod shadow_dom;
 pub mod gc;
 pub mod window;
 pub mod interp;
@@ -119,6 +122,12 @@ impl Runtime {
 
     fn with<R>(&mut self, doc: &mut Document, f: impl FnOnce(&mut interp::Interp) -> R) -> R {
         self.interp.doc = doc as *mut Document;
+        if !self.interp.dom.ce_doc_marked {
+            self.interp.dom.ce_doc_marked = true;
+            let root = doc.root;
+            self.interp.ce_mark_tree(root);
+            self.interp.frames_inserted(root);
+        }
         let r = f(&mut self.interp);
         self.interp.maybe_gc();
         self.interp.doc = core::ptr::null_mut();
