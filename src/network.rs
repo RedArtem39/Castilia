@@ -225,6 +225,8 @@ pub struct LoadOptions {
     pub code_memory: Option<Box<dyn crate::platform::CodeMemory>>,
     /// Host stop signal for runaway scripts.
     pub interrupt: Option<Box<dyn crate::platform::Interrupt>>,
+    /// The caller lays the page out itself (a `View`): skip the loader's own layout passes.
+    pub skip_layout: bool,
 }
 
 /// [`load_page`] with an explicit execution mode and limits.
@@ -499,6 +501,7 @@ fn load_page_mode<F: Fetcher>(
         // SAFETY: erases the borrow's lifetime; the pointer is only dereferenced while this function
         // runs and the host holding it is dropped (`clear_host`) before returning.
         let erased: *mut (dyn Fetcher + 'static) = unsafe { core::mem::transmute::<*mut (dyn Fetcher + '_), *mut (dyn Fetcher + 'static)>(fetcher_ptr as *mut (dyn Fetcher + '_)) };
+        let skip_layout = load_options.skip_layout;
         let max_js = load_options.config.max_script_bytes;
         let config = load_options.config.clone();
         let options = crate::page::PageOptions {
@@ -534,17 +537,21 @@ fn load_page_mode<F: Fetcher>(
         {
             let (code_memory, interrupt) = page.take_platform();
             drop(page);
-            return load_page_mode(fetcher, &next, width, fonts, reader, LoadOptions { config, code_memory, interrupt }, hops + 1);
+            return load_page_mode(fetcher, &next, width, fonts, reader, LoadOptions { config, code_memory, interrupt, skip_layout }, hops + 1);
         }
         let mut font_cache = FontCache::default();
         let faces = page.font_faces();
         let used = if faces.is_empty() { Default::default() } else { page.used_fonts(width) };
         load_fonts(fetcher, &base, &faces, &used, fonts, &mut font_cache);
-        let mut display = page.render(width, fonts);
+        let mut display = if skip_layout {
+            DisplayList { width, height: 0.0, background: 0, commands: Vec::new(), hit_regions: Vec::new(), container_sizes: Vec::new(), scrollers: Vec::new(), cursors: Default::default(), groups: Vec::new(), scroll_pos: (0.0, 0.0) }
+        } else {
+            page.render(width, fonts)
+        };
         // scripts that measure the page (ResizeObserver, rAF reading clientHeight) react to the
         // first layout; give them two frames
         let mut changed = false;
-        for _ in 0..2 {
+        for _ in 0..(if skip_layout { 0 } else { 2 }) {
             if !page.after_layout() {
                 break;
             }
@@ -568,7 +575,7 @@ fn load_page_mode<F: Fetcher>(
                 sources.push(s);
             }
         }
-        let sizes = probe_images(fetcher, &base, &sources);
+        let sizes = if skip_layout { Default::default() } else { probe_images(fetcher, &base, &sources) };
         if !sizes.is_empty() {
             page.set_image_sizes(sizes);
             display = page.render(width, fonts);

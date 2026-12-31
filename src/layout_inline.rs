@@ -507,10 +507,23 @@ impl<'a> Ctx<'a> {
         if self.depth >= MAX_DEPTH {
             return (0.0, 0.0);
         }
+        let cached = bx.id < self.doc.nodes.len() && self.cache.is_some() && self.sticky.is_none();
+        if cached
+            && let Some(v) = self.cache.and_then(|c| c.borrow_mut().intrinsic(bx.key(), bx.id))
+        {
+            self.intr[bx.key()] = Some(v);
+            return v;
+        }
+        let groups = self.groups.len();
         self.depth += 1;
         let v = self.intrinsic_uncached(bx);
         self.depth -= 1;
         self.intr[bx.key()] = Some(v);
+        if cached && self.groups.len() == groups {
+            if let Some(c) = self.cache {
+                c.borrow_mut().put_intrinsic(bx.key(), bx.id, v);
+            }
+        }
         v
     }
 

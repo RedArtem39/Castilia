@@ -757,6 +757,12 @@ pub struct StyleSheet {
     pub has_container: bool,
     /// `@import` targets: (url, media query).
     pub imports: Vec<(String, String)>,
+    /// Hash of the source text: equal ids mean equal sheets.
+    pub id: u64,
+    /// Selectors that look at descendants (`:has()`, `:focus-within`): changes deep in the tree
+    /// can restyle ancestors.
+    pub uses_relational: bool,
+    pub uses_focus_within: bool,
     layers: Vec<String>,
     audit: CssAudit,
 }
@@ -786,6 +792,11 @@ pub fn parse(source: &str) -> StyleSheet {
 fn parse_origin(source: &str, origin: u8) -> StyleSheet {
     let source = remove_comments(source);
     let mut sheet = StyleSheet::default();
+    let mut h = crate::layout::Fx::default();
+    h.s(&source);
+    sheet.id = h.0;
+    sheet.uses_relational = source.contains(":has(");
+    sheet.uses_focus_within = source.contains("focus-within");
     parse_rules(&source, &mut sheet, origin, u16::MAX, None);
     sheet
 }
@@ -1844,8 +1855,8 @@ pub fn compute_with_rules_ctx(doc: &Document, active: &ActiveRules, vp: Viewport
                 out.nodes[id] = Some(Box::new(s));
             }
             NodeKind::Element { .. } => {
-                let parent = node.parent.map(|p| out.get(p).clone());
-                let (style, before, after) = compute_element(doc, id, parent.as_ref(), active, vp, root_font, &out, containers);
+                let parent = node.parent.map(|p| out.get(p));
+                let (style, before, after) = compute_element(doc, id, parent, active, vp, root_font, &out, containers);
                 if doc.nodes[id].tag() == Some("html") {
                     root_font = style.font_size;
                 }
@@ -1862,6 +1873,79 @@ pub fn compute_with_rules_ctx(doc: &Document, active: &ActiveRules, vp: Viewport
         }
     }
     out
+}
+
+/// [`compute_styles`] reusing `old` styles of nodes that are not `dirty` and whose parent's
+/// style did not change. Returns the styles and, per node, whether (main, before, after) changed.
+pub fn compute_styles_reusing(doc: &Document, author: &StyleSheet, vp: Viewport, mut old: Styles, dirty: &[bool]) -> (Styles, Vec<[bool; 3]>) {
+    let ua = parse_origin(UA_CSS, 0);
+    let active = ActiveRules::new(&[&ua, author], vp);
+    let containers = BTreeMap::new();
+    let n = doc.nodes.len();
+    let mut none = Style::initial();
+    none.display = Display::None;
+    let mut out = Styles { nodes: (0..n).map(|_| None).collect(), before: (0..n).map(|_| None).collect(), after: (0..n).map(|_| None).collect(), none };
+    let mut changed = vec![[true; 3]; n];
+    let mut computed = vec![false; n];
+    let mut stack = vec![doc.root];
+    let mut root_font = 16.0;
+    let mut all = false;
+    let take = |v: &mut Vec<Option<Box<Style>>>, i: usize| v.get_mut(i).and_then(|s| s.take());
+    while let Some(id) = stack.pop() {
+        let node = &doc.nodes[id];
+        let parent_changed = node.parent.is_none_or(|p| changed.get(p).is_none_or(|c| c[0]));
+        let reuse = !all && !dirty.get(id).copied().unwrap_or(true) && !parent_changed && old.nodes.get(id).is_some_and(|s| s.is_some());
+        match &node.kind {
+            NodeKind::Document => {
+                let mut s = Style::initial();
+                s.display = Display::Block;
+                changed[id] = [old.nodes.get(id).and_then(|o| o.as_deref()) != Some(&s), false, false];
+                out.nodes[id] = Some(Box::new(s));
+            }
+            NodeKind::Comment(_) | NodeKind::Fragment => {}
+            _ if reuse => {
+                out.nodes[id] = take(&mut old.nodes, id);
+                out.before[id] = take(&mut old.before, id);
+                out.after[id] = take(&mut old.after, id);
+                changed[id] = [false; 3];
+                if node.tag() == Some("html") {
+                    root_font = out.get(id).font_size;
+                }
+            }
+            NodeKind::Text(_) => {
+                let parent = node.parent.map(|p| out.get(p));
+                let mut s = parent.map_or_else(Style::initial, Style::inherit_from);
+                s.display = Display::Inline;
+                changed[id] = [old.nodes.get(id).and_then(|o| o.as_deref()) != Some(&s), false, false];
+                out.nodes[id] = Some(Box::new(s));
+            }
+            NodeKind::Element { .. } => {
+                let parent = node.parent.map(|p| out.get(p));
+                let (style, before, after) = compute_element(doc, id, parent, &active, vp, root_font, &out, &containers);
+                fn o(v: &[Option<Box<Style>>], id: usize) -> Option<&Style> {
+                    v.get(id).and_then(|s| s.as_deref())
+                }
+                changed[id] = [o(&old.nodes, id) != Some(&style), o(&old.before, id) != before.as_ref(), o(&old.after, id) != after.as_ref()];
+                if node.tag() == Some("html") {
+                    if o(&old.nodes, id).is_none_or(|s| s.font_size != style.font_size) {
+                        // rem units everywhere depend on it
+                        all = true;
+                    }
+                    root_font = style.font_size;
+                }
+                out.nodes[id] = Some(Box::new(style));
+                out.before[id] = before.map(Box::new);
+                out.after[id] = after.map(Box::new);
+            }
+        }
+        computed[id] = true;
+        for &c in node.children.iter().rev() {
+            if !computed[c] {
+                stack.push(c);
+            }
+        }
+    }
+    (out, changed)
 }
 
 fn compute_element(

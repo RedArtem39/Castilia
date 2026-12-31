@@ -370,6 +370,11 @@ impl<F: Fetcher + 'static, T: FontMetrics + GlyphSource> View<F, T> {
     pub fn page_mut(&mut self) -> Option<&mut Page> {
         self.page.as_mut()
     }
+    /// (reused, computed) box layouts of the current page, for diagnostics.
+    pub fn layout_cache_stats(&self) -> (usize, usize) {
+        self.page.as_ref().map(|p| p.layout_cache_stats()).unwrap_or_default()
+    }
+
     pub fn display_list(&self) -> &DisplayList {
         &self.display
     }
@@ -430,7 +435,7 @@ impl<F: Fetcher + 'static, T: FontMetrics + GlyphSource> View<F, T> {
         let config = self.config.clone();
         let result = {
             let mut f = self.fetcher.borrow_mut();
-            crate::network::load_page_with(&mut *f, url, self.width, &self.fonts, LoadOptions { config, code_memory: None, interrupt: None })
+            crate::network::load_page_with(&mut *f, url, self.width, &self.fonts, LoadOptions { config, code_memory: None, interrupt: None, skip_layout: true })
         };
         match result {
             Ok(loaded) => {

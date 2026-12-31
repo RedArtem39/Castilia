@@ -628,7 +628,7 @@ pub(crate) struct Pending {
     pub fixed: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Out {
     pub w: f32,
     pub h: f32,
@@ -764,6 +764,7 @@ impl Floats {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Args {
     pub avail_w: f32,
     pub cb_h: Option<f32>,
@@ -795,9 +796,388 @@ pub(crate) struct Ctx<'a> {
     pub sticky: Option<&'a alloc::collections::BTreeMap<NodeId, (f32, f32)>>,
     /// Scroll groups handed out so far.
     pub groups: Vec<ScrollGroup>,
+    /// Results of earlier layouts of this document.
+    pub cache: Option<&'a core::cell::RefCell<LayoutCache>>,
 }
 
 pub(crate) const MAX_DEPTH: usize = 90;
+
+/// Small fast hash (FxHash) for layout cache keys.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Fx(pub u64);
+impl Fx {
+    pub fn u(&mut self, v: u64) -> &mut Self {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        self
+    }
+    pub fn s(&mut self, t: &str) -> &mut Self {
+        self.u(t.len() as u64);
+        for c in t.as_bytes().chunks(8) {
+            let mut b = [0u8; 8];
+            b[..c.len()].copy_from_slice(c);
+            self.u(u64::from_le_bytes(b));
+        }
+        self
+    }
+}
+
+/// Layout results kept between layouts of the same document: boxes whose subtree (DOM and
+/// computed styles) did not change and that are laid out with the same constraints reuse their
+/// previous result. Scripts that touch one part of the page, `:hover` styles and similar small
+/// changes then lay out only what changed and its ancestors.
+#[derive(Default)]
+pub struct LayoutCache {
+    global: u64,
+    /// Subtree signature of every node for the current layout.
+    pub(crate) sig: Vec<u64>,
+    prev_styles: Option<Styles>,
+    style_ids: Vec<[u32; 3]>,
+    next_id: u32,
+    old: alloc::collections::BTreeMap<(NodeId, u64), (u64, Out)>,
+    new: alloc::collections::BTreeMap<(NodeId, u64), (u64, Out)>,
+    intr_old: alloc::collections::BTreeMap<usize, (u64, (f32, f32))>,
+    intr_new: alloc::collections::BTreeMap<usize, (u64, (f32, f32))>,
+    pub hits: usize,
+    pub misses: usize,
+    /// Per node: hash of the node itself (kind, tag, attributes, text) and of its child list.
+    own: Vec<u64>,
+    kids: Vec<u64>,
+    prev_ui: Option<crate::dom::UiState>,
+    /// Sheet id, viewport, form values and quirks of the last styling.
+    prev_inputs: u64,
+}
+
+/// What the next style pass may reuse.
+pub(crate) enum StylePlan {
+    Full,
+    /// Old styles and the nodes that must be restyled (with their subtrees).
+    Partial(Styles, Vec<bool>),
+}
+
+/// Results bigger than this (commands) are not kept; their children are.
+const CACHE_MAX_CMDS: usize = 4000;
+
+impl core::fmt::Debug for LayoutCache {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "LayoutCache({} boxes)", self.old.len())
+    }
+}
+
+impl LayoutCache {
+    pub fn clear(&mut self) {
+        *self = LayoutCache::default();
+    }
+
+    /// Before styling: find what changed since the last layout (DOM, user-interface state) and
+    /// decide whether the old styles can be reused for the rest.
+    pub(crate) fn plan_style(&mut self, doc: &Document, sheet: &crate::css::StyleSheet, viewport: Viewport) -> StylePlan {
+        let n = doc.nodes.len();
+        let mut own = alloc::vec![0u64; n];
+        let mut kids = alloc::vec![0u64; n];
+        for (i, node) in doc.nodes.iter().enumerate() {
+            let mut h = Fx::default();
+            match &node.kind {
+                NodeKind::Element { tag, attributes } => {
+                    h.u(1).s(tag);
+                    for (k, v) in attributes {
+                        h.s(k).s(v);
+                    }
+                }
+                NodeKind::Text(t) => {
+                    h.u(2).s(t);
+                }
+                NodeKind::Comment(_) => {
+                    h.u(3);
+                }
+                NodeKind::Document => {
+                    h.u(4);
+                }
+                NodeKind::Fragment => {
+                    h.u(5);
+                }
+            }
+            h.u(node.parent.map(|p| p as u64 + 1).unwrap_or(0));
+            own[i] = h.0;
+            let mut k = Fx::default();
+            for &c in &node.children {
+                k.u(c as u64);
+            }
+            kids[i] = k.0;
+        }
+        let prev_own = core::mem::replace(&mut self.own, own);
+        let prev_kids = core::mem::replace(&mut self.kids, kids);
+        let ui = doc.ui.get();
+        let prev_ui = self.prev_ui.replace(ui);
+        let mut g = Fx::default();
+        g.u(sheet.id).u(viewport.width.to_bits() as u64).u(viewport.height.to_bits() as u64).u(doc.quirks as u64);
+        for (k, v) in &doc.values {
+            g.u(*k as u64).s(v);
+        }
+        let inputs = core::mem::replace(&mut self.prev_inputs, g.0);
+        let Some(prev_ui) = prev_ui else { return StylePlan::Full };
+        if inputs != g.0 || sheet.uses_relational || (sheet.uses_focus_within && prev_ui.focus != ui.focus) || prev_own.len() > n || self.prev_styles.is_none() {
+            return StylePlan::Full;
+        }
+        let mut roots = alloc::vec![false; n];
+        let mark = |roots: &mut Vec<bool>, i: NodeId| {
+            if i >= n {
+                return;
+            }
+            roots[i] = true;
+            // sibling combinators: later siblings may match differently
+            if doc.nodes[i].tag().is_some()
+                && let Some(p) = doc.nodes[i].parent
+            {
+                let sibs = &doc.nodes[p].children;
+                if let Some(pos) = sibs.iter().position(|&c| c == i) {
+                    for &c in &sibs[pos + 1..] {
+                        roots[c] = true;
+                    }
+                }
+            }
+        };
+        for i in 0..n {
+            let fresh = i >= prev_own.len();
+            if fresh || prev_own[i] != self.own[i] {
+                mark(&mut roots, i);
+                // text changes can flip `:empty` and similar on the parent
+                if matches!(doc.nodes[i].kind, NodeKind::Text(_))
+                    && let Some(p) = doc.nodes[i].parent
+                {
+                    mark(&mut roots, p);
+                }
+            }
+            if fresh || prev_kids.get(i) != self.kids.get(i) {
+                mark(&mut roots, i);
+            }
+        }
+        let chain = |n0: Option<NodeId>| -> Vec<NodeId> {
+            let mut v = Vec::new();
+            let mut cur = n0;
+            while let Some(id) = cur {
+                if id >= n || v.len() > 4096 {
+                    break;
+                }
+                v.push(id);
+                cur = doc.nodes[id].parent;
+            }
+            v
+        };
+        let mut ui_pair = |a: Option<NodeId>, b: Option<NodeId>, roots: &mut Vec<bool>| {
+            if a == b {
+                return;
+            }
+            let (ca, cb) = (chain(a), chain(b));
+            for &x in ca.iter().filter(|x| !cb.contains(x)).chain(cb.iter().filter(|x| !ca.contains(x))) {
+                mark(roots, x);
+            }
+        };
+        ui_pair(prev_ui.hover, ui.hover, &mut roots);
+        ui_pair(prev_ui.active, ui.active, &mut roots);
+        if prev_ui.focus != ui.focus || prev_ui.focus_visible != ui.focus_visible {
+            for f in [prev_ui.focus, ui.focus].into_iter().flatten() {
+                mark(&mut roots, f);
+            }
+        }
+        if prev_ui.target != ui.target {
+            for t in [prev_ui.target, ui.target].into_iter().flatten() {
+                mark(&mut roots, t);
+            }
+        }
+        // a dirty node restyles its whole subtree (descendant combinators)
+        let mut dirty = roots;
+        let mut stack = alloc::vec![(doc.root, false)];
+        while let Some((id, inherited)) = stack.pop() {
+            if id >= n {
+                continue;
+            }
+            let d = inherited || dirty[id];
+            dirty[id] = d;
+            for &c in &doc.nodes[id].children {
+                stack.push((c, d));
+            }
+        }
+        let Some(old) = self.prev_styles.take() else { return StylePlan::Full };
+        StylePlan::Partial(old, dirty)
+    }
+
+    /// Compute subtree signatures for a new layout with `styles`. `changed` says which styles
+    /// differ from the previous ones when the style pass knows (incremental styling).
+    pub(crate) fn begin(&mut self, doc: &Document, styles: &Styles, viewport: Viewport, changed: Option<&[[bool; 3]]>) {
+        let n = doc.nodes.len();
+        let mut g = Fx::default();
+        g.u(viewport.width.to_bits() as u64).u(viewport.height.to_bits() as u64).u(doc.quirks as u64);
+        for (k, v) in &doc.values {
+            g.u(*k as u64).s(v);
+        }
+        for (k, v) in &doc.selections {
+            g.u(*k as u64).u(v.0 as u64).u(v.1 as u64).u(v.2 as u64);
+        }
+        for (k, v) in &doc.scroll {
+            if *k != doc.root {
+                g.u(*k as u64).u(v.0.to_bits() as u64).u(v.1.to_bits() as u64);
+            }
+        }
+        if g.0 != self.global {
+            let next = self.next_id;
+            self.clear();
+            self.next_id = next;
+            self.global = g.0;
+        }
+        // stable ids for unchanged computed styles
+        let mut ids = alloc::vec![[0u32; 3]; n];
+        for (i, slot) in ids.iter_mut().enumerate() {
+            for (k, id) in slot.iter_mut().enumerate() {
+                let pick = |st: &Styles| -> Option<*const Style> {
+                    let v = match k {
+                        0 => st.nodes.get(i),
+                        1 => st.before.get(i),
+                        _ => st.after.get(i),
+                    };
+                    v.and_then(|s| s.as_deref()).map(|s| s as *const Style)
+                };
+                let Some(cur) = pick(styles) else { continue };
+                let same = match changed {
+                    Some(c) => c.get(i).is_some_and(|c| !c[k]),
+                    // SAFETY: pointers into live `Styles` values borrowed for this call
+                    None => self.prev_styles.as_ref().and_then(pick).is_some_and(|old| unsafe { *old == *cur }),
+                };
+                let prev = self.style_ids.get(i).map(|p| p[k]).unwrap_or(0);
+                *id = if same && prev != 0 {
+                    prev
+                } else {
+                    self.next_id += 1;
+                    self.next_id
+                };
+            }
+        }
+        // post-order over the light tree
+        let mut sig = alloc::vec![0u64; n];
+        let mut order = Vec::with_capacity(n);
+        let mut stack = alloc::vec![doc.root];
+        while let Some(id) = stack.pop() {
+            if id >= n {
+                continue;
+            }
+            order.push(id);
+            stack.extend(doc.nodes[id].children.iter().copied());
+        }
+        for &id in order.iter().rev() {
+            let node = &doc.nodes[id];
+            let mut h = Fx::default();
+            match &node.kind {
+                NodeKind::Element { tag, attributes } => {
+                    h.u(1).s(tag);
+                    for (k, v) in attributes {
+                        h.s(k).s(v);
+                    }
+                    if tag == "li"
+                        && let Some(p) = node.parent
+                    {
+                        // list numbers come from the siblings and the list's attributes
+                        let pos = doc.nodes[p].children.iter().position(|&c| c == id).unwrap_or(0);
+                        h.u(pos as u64);
+                        if let NodeKind::Element { attributes, .. } = &doc.nodes[p].kind {
+                            for (k, v) in attributes {
+                                h.s(k).s(v);
+                            }
+                        }
+                    }
+                }
+                NodeKind::Text(t) => {
+                    h.u(2).s(t);
+                }
+                NodeKind::Comment(_) => {
+                    h.u(3);
+                }
+                NodeKind::Document => {
+                    h.u(4);
+                }
+                NodeKind::Fragment => {
+                    h.u(5);
+                }
+            }
+            let [a, b, c] = ids[id];
+            h.u(a as u64).u(b as u64).u(c as u64);
+            for &c in &node.children {
+                h.u(sig.get(c).copied().unwrap_or(0));
+            }
+            sig[id] = h.0 | 1;
+        }
+        self.sig = sig;
+        self.style_ids = ids;
+        self.new.clear();
+        self.intr_new.clear();
+    }
+
+    /// The layout is done: keep what was used or computed, and the styles to compare against.
+    pub(crate) fn end(&mut self, styles: Styles) {
+        self.old = core::mem::take(&mut self.new);
+        self.intr_old = core::mem::take(&mut self.intr_new);
+        self.prev_styles = Some(styles);
+    }
+
+    fn args_key(a: &Args, fl: bool) -> u64 {
+        let o = |v: Option<f32>| v.map(|v| v.to_bits() as u64 + 1).unwrap_or(0);
+        let mut h = Fx::default();
+        h.u(a.avail_w.to_bits() as u64).u(o(a.cb_h)).u(o(a.forced_w)).u(o(a.forced_h)).u(a.shrink as u64).u(fl as u64);
+        h.0
+    }
+
+    fn get(&mut self, id: NodeId, key: u64) -> Option<Out> {
+        let sig = *self.sig.get(id)?;
+        if sig == 0 {
+            return None;
+        }
+        if let Some((s, o)) = self.new.get(&(id, key))
+            && *s == sig
+        {
+            self.hits += 1;
+            return Some(o.clone());
+        }
+        let (s, o) = self.old.remove(&(id, key))?;
+        if s != sig {
+            return None;
+        }
+        self.hits += 1;
+        let r = o.clone();
+        self.new.insert((id, key), (s, o));
+        Some(r)
+    }
+
+    fn put(&mut self, id: NodeId, key: u64, out: &Out) {
+        let Some(&sig) = self.sig.get(id) else { return };
+        if sig == 0 {
+            return;
+        }
+        let size = out.paint.cmds.len() + out.layers.iter().map(|l| l.1.cmds.len()).sum::<usize>();
+        if size > CACHE_MAX_CMDS {
+            return;
+        }
+        self.misses += 1;
+        self.new.insert((id, key), (sig, out.clone()));
+    }
+
+    pub(crate) fn intrinsic(&mut self, key: usize, id: NodeId) -> Option<(f32, f32)> {
+        let sig = *self.sig.get(id)?;
+        if let Some((s, v)) = self.intr_old.get(&key)
+            && *s == sig
+        {
+            let v = *v;
+            self.intr_new.insert(key, (sig, v));
+            return Some(v);
+        }
+        None
+    }
+
+    pub(crate) fn put_intrinsic(&mut self, key: usize, id: NodeId, v: (f32, f32)) {
+        if let Some(&sig) = self.sig.get(id)
+            && sig != 0
+        {
+            self.intr_new.insert(key, (sig, v));
+        }
+    }
+}
 
 pub(crate) fn collapse(a: f32, b: f32) -> f32 {
     if a >= 0.0 && b >= 0.0 {
@@ -832,6 +1212,10 @@ pub fn layout(doc: &Document, styles: &Styles, viewport: Viewport, fonts: &dyn F
 
 /// [`layout`] with the offsets of sticky boxes (from [`sticky_offsets`] on a first pass).
 pub fn layout_sticky(doc: &Document, styles: &Styles, viewport: Viewport, fonts: &dyn FontMetrics, sticky: Option<&alloc::collections::BTreeMap<NodeId, (f32, f32)>>) -> DisplayList {
+    layout_with_cache(doc, styles, viewport, fonts, sticky, None)
+}
+
+pub(crate) fn layout_with_cache(doc: &Document, styles: &Styles, viewport: Viewport, fonts: &dyn FontMetrics, sticky: Option<&alloc::collections::BTreeMap<NodeId, (f32, f32)>>, cache: Option<&core::cell::RefCell<LayoutCache>>) -> DisplayList {
     let mut ctx = Ctx {
         sticky,
         doc,
@@ -845,6 +1229,7 @@ pub fn layout_sticky(doc: &Document, styles: &Styles, viewport: Viewport, fonts:
         containers: Vec::new(),
         fieldset_gap: None,
         groups: Vec::new(),
+        cache: if sticky.is_some() { None } else { cache },
     };
     ctx.layout_document()
 }
@@ -1165,9 +1550,33 @@ impl<'a> Ctx<'a> {
             return Out::default();
         }
         let s = self.style(bx);
+        let mut fl = fl;
+        // floats that ended above the box cannot change its layout
+        let floats_empty = |fl: &Option<(&mut Floats, f32, f32)>| fl.as_ref().is_none_or(|(f, _, y)| f.list.iter().all(|b| b.y1 <= *y));
+        let float_count = |fl: &Option<(&mut Floats, f32, f32)>| fl.as_ref().map(|f| f.0.list.len()).unwrap_or(0);
+        let floats_before = float_count(&fl);
+        let key = match self.cache {
+            Some(_) if bx.pseudo == 0 && bx.id < self.doc.nodes.len() && !is_root && self.cell_border_skip.is_none() && self.fieldset_gap.is_none() && floats_empty(&fl) => Some(LayoutCache::args_key(a, fl.is_some())),
+            _ => None,
+        };
+        if let (Some(k), Some(c)) = (key, self.cache)
+            && let Some(o) = c.borrow_mut().get(bx.id, k)
+        {
+            return o;
+        }
+        let (groups, containers) = (self.groups.len(), self.containers.len());
         self.depth += 1;
-        let out = self.layout_box_inner(bx, s, a, fl, is_root);
+        let inner_fl = fl.as_mut().map(|(f, x, y)| (&mut **f, *x, *y));
+        let out = self.layout_box_inner(bx, s, a, inner_fl, is_root);
         self.depth -= 1;
+        if let (Some(k), Some(c)) = (key, self.cache)
+            && self.groups.len() == groups
+            && self.containers.len() == containers
+            && float_count(&fl) == floats_before
+            && self.depth + 1 < MAX_DEPTH
+        {
+            c.borrow_mut().put(bx.id, k, &out);
+        }
         out
     }
 

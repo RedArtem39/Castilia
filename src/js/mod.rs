@@ -156,7 +156,7 @@ impl Runtime {
         self.interp.dom.viewport = (w, h);
     }
 
-    pub fn set_layout(&mut self, rects: BTreeMap<usize, [f32; 4]>) {
+    pub fn set_layout(&mut self, rects: Rc<BTreeMap<usize, [f32; 4]>>) {
         self.interp.dom.rects = rects;
     }
 

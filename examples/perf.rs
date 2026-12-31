@@ -66,6 +66,15 @@ fn run(path: &str, w: f32, h: f32) {
         }
     }
     println!("hover frame     {:8.1} ms (avg of {n})", ms(t) / n as f64);
+    let t = Instant::now();
+    for _ in 0..n {
+        view.tick(16.0);
+        if view.needs_paint() {
+            view.paint(&mut out);
+        }
+    }
+    println!("timer frame     {:8.1} ms (avg of {n})", ms(t) / n as f64);
+    println!("layout cache    {:?} (reused, computed)", view.layout_cache_stats());
     if let Ok(p) = std::env::var("PERF_SHOT") {
         std::fs::write(p, castilia::raster::encode::png(&out.0)).unwrap();
     }

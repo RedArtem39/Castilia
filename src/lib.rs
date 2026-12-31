@@ -103,6 +103,29 @@ pub(crate) fn embedded_css(document: &Document, link_css: &alloc::collections::B
 }
 
 pub(crate) fn render_document(document: &Document, sheet: &css::StyleSheet, viewport: Viewport, fonts: &dyn FontMetrics) -> DisplayList {
+    render_document_cached(document, sheet, viewport, fonts, None)
+}
+
+/// [`render_document`] reusing the unchanged parts of earlier layouts kept in `cache`.
+pub(crate) fn render_document_cached(document: &Document, sheet: &css::StyleSheet, viewport: Viewport, fonts: &dyn FontMetrics, cache: Option<&core::cell::RefCell<layout::LayoutCache>>) -> DisplayList {
+    if let Some(c) = cache
+        && !sheet.has_container
+    {
+        let plan = c.borrow_mut().plan_style(document, sheet, viewport);
+        let (styles, changed) = match plan {
+            layout::StylePlan::Full => (css::compute_styles(document, sheet, viewport), None),
+            layout::StylePlan::Partial(old, dirty) => {
+                let (s, ch) = css::compute_styles_reusing(document, sheet, viewport, old, &dirty);
+                (s, Some(ch))
+            }
+        };
+        c.borrow_mut().begin(document, &styles, viewport, changed.as_deref());
+        let mut first = layout::layout_with_cache(document, &styles, viewport, fonts, None, Some(c));
+        find_scrollers(document, &styles, &mut first);
+        let list = with_sticky(document, &styles, viewport, fonts, first);
+        c.borrow_mut().end(styles);
+        return list;
+    }
     let styles = css::compute_styles(document, sheet, viewport);
     let mut first = layout::layout(document, &styles, viewport, fonts);
     if !sheet.has_container {
