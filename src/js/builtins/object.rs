@@ -123,6 +123,7 @@ pub fn define_from_descriptor(it: &mut Interp, o: &Obj, key: Key, desc: &Value) 
             s = None;
         }
         flags &= !WRITABLE;
+        array_slot_out(o, &key);
         o.borrow_mut().props.insert(key, Prop { slot: Slot::Accessor(g, s), flags });
     } else {
         apply(&mut flags, WRITABLE, writable);
@@ -131,13 +132,31 @@ pub fn define_from_descriptor(it: &mut Interp, o: &Obj, key: Key, desc: &Value) 
             (None, Some(Prop { slot: Slot::Data(v), .. })) => v.clone(),
             _ => Value::Undefined,
         };
-        if matches!(o.borrow().class, Class::Array(_)) && (key.as_index().is_some() || matches!(&key, Key::S(s) if &**s == "length")) {
+        let is_arr = matches!(o.borrow().class, Class::Array(_));
+        if is_arr && key.as_index().is_some() && (flags != ALL || o.borrow().elem_flags != ALL) {
+            // elements with their own attributes live in the property map
+            array_slot_out(o, &key);
+            o.borrow_mut().props.insert(key, Prop { slot: Slot::Data(v), flags });
+        } else if is_arr && (key.as_index().is_some() || matches!(&key, Key::S(s) if &**s == "length")) {
+            o.borrow_mut().props.remove(&key);
             it.define_data(o, key, v, flags);
         } else {
             o.borrow_mut().props.insert(key, Prop { slot: Slot::Data(v), flags });
         }
     }
     Ok(())
+}
+
+/// Make room for array index `key` in the property map: the dense slot becomes a hole.
+fn array_slot_out(o: &Obj, key: &Key) {
+    let Some(i) = key.as_index() else { return };
+    if let Class::Array(a) = &mut o.borrow_mut().class {
+        if i < a.len() {
+            a[i] = hole();
+        } else if i < 50_000_000 {
+            a.resize(i + 1, hole());
+        }
+    }
 }
 
 pub fn key_name(k: &Key) -> String {
@@ -165,7 +184,7 @@ fn setup_object(it: &mut Interp) {
         Ok(Value::Bool(sealed && match c.arg(0) {
             Value::Obj(o) => {
                 let ob = o.borrow();
-                let arr_ok = true;
+                let arr_ok = !matches!(&ob.class, Class::Array(a) if !a.is_empty()) || ob.elem_flags & WRITABLE == 0;
                 arr_ok && ob.props.keys().iter().all(|k| ob.props.get(k).is_none_or(|p| !matches!(p.slot, Slot::Data(_)) || p.flags & WRITABLE == 0))
             }
             _ => true,
@@ -283,6 +302,7 @@ fn object_freeze(it: &mut Interp, c: &Call) -> Res {
         typed_integrity(it, &o, 2)?;
         let mut ob = o.borrow_mut();
         ob.extensible = false;
+        ob.elem_flags &= !(CONFIGURABLE | WRITABLE);
         let keys = ob.props.keys();
         for k in keys {
             if let Some(p) = ob.props.get_mut(&k) {
@@ -299,6 +319,7 @@ fn object_seal(it: &mut Interp, c: &Call) -> Res {
         typed_integrity(it, &o, 1)?;
         let mut ob = o.borrow_mut();
         ob.extensible = false;
+        ob.elem_flags &= !CONFIGURABLE;
         for k in ob.props.keys() {
             if let Some(p) = ob.props.get_mut(&k) {
                 p.flags &= !CONFIGURABLE;
@@ -316,7 +337,8 @@ fn object_is_frozen(_: &mut Interp, c: &Call) -> Res {
                 Class::Typed(v) => v.len0() == 0,
                 _ => true,
             };
-            typed_ok && !ob.extensible && ob.props.keys().iter().all(|k| ob.props.get(k).is_none_or(|p| p.flags & CONFIGURABLE == 0))
+            let arr_ok = !matches!(&ob.class, Class::Array(a) if a.iter().any(|v| !is_hole(v))) || ob.elem_flags & CONFIGURABLE == 0;
+            arr_ok && typed_ok && !ob.extensible && ob.props.keys().iter().all(|k| ob.props.get(k).is_none_or(|p| p.flags & CONFIGURABLE == 0))
         }
         _ => true,
     }))
@@ -757,10 +779,13 @@ fn setup_symbol(it: &mut Interp) {
     for (n, s) in wk {
         it.define_data(&ctor, Key::str(n), Value::Sym(s), 0);
     }
+    let holder = it.alloc(Object::new(None, Class::Plain));
     for (n, d) in [("isConcatSpreadable", "Symbol.isConcatSpreadable"), ("match", "Symbol.match"), ("matchAll", "Symbol.matchAll"), ("replace", "Symbol.replace"), ("search", "Symbol.search"), ("split", "Symbol.split"), ("unscopables", "Symbol.unscopables")] {
         let s = it.new_symbol(Some(Rc::from(d)));
-        it.define_data(&ctor, Key::str(n), Value::Sym(s), 0);
+        it.define_data(&ctor, Key::str(n), Value::Sym(s.clone()), 0);
+        it.define_data(&holder, Key::str(n), Value::Sym(s), 0);
     }
+    it.protos.as_mut().expect("realm").extra.insert("symbols", holder);
     it.def_method(&ctor, "for", 1, symbol_for);
     it.def_method(&ctor, "keyFor", 1, symbol_key_for);
     it.def_method(&proto, "toString", 0, symbol_to_string);

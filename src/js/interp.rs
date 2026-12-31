@@ -294,6 +294,15 @@ impl Interp {
         self.wk.as_ref().expect("realm initialised")
     }
 
+    /// One of the other well-known symbols (`isConcatSpreadable`, `match`, `unscopables`...).
+    pub fn wk_sym(&self, name: &str) -> Option<Sym> {
+        let h = self.protos().extra.get("symbols")?;
+        match h.borrow().props.get(&Key::str(name)) {
+            Some(Prop { slot: Slot::Data(Value::Sym(s)), .. }) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
     /// Reset the work budget and tell the host a new task starts.
     pub fn begin_task(&mut self) {
         let here = 0u8;
@@ -1746,6 +1755,11 @@ impl Interp {
             Expr::ImportCall(spec) => {
                 let s = self.eval(spec, env)?;
                 self.dynamic_import_value(&s)
+            }
+            Expr::ImportCallOpts(spec, opts) => {
+                let s = self.eval(spec, env)?;
+                let o = self.eval(opts, env)?;
+                self.dynamic_import_opts(&s, &o, None)
             }
             Expr::ImportMeta => {
                 let o = self.new_object();

@@ -6,10 +6,18 @@ pub fn setup(it: &mut Interp) {
     let proto = it.protos().array.clone();
     let ctor = it.make_ctor("Array", 1, array_ctor, &proto);
     it.def_method(&ctor, "isArray", 1, |_, c| Ok(Value::Bool(matches!(c.arg(0), Value::Obj(o) if o.is_array()))));
-    it.def_method(&ctor, "of", 0, |it, c| Ok(it.new_array(c.args.to_vec())));
+    it.def_method(&ctor, "of", 0, array_of);
     it.def_method(&ctor, "from", 1, array_from);
     let species = it.wk().species.clone();
-    let _ = species;
+    let sg = it.new_native("get [Symbol.species]", 0, |_, c| Ok(c.this.clone()));
+    it.define_accessor_part(&ctor, Key::Y(species.0.id), Some(sg), true, CONFIGURABLE);
+    if let Some(u) = it.wk_sym("unscopables") {
+        let us = it.alloc(Object::new(None, Class::Plain));
+        for n in ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"] {
+            it.define_data(&us, Key::str(n), Value::Bool(true), ALL);
+        }
+        it.define_data(&proto, Key::Y(u.0.id), Value::Obj(us), CONFIGURABLE);
+    }
 
     let methods: &[(&str, u32, NativeFn)] = &[
         ("push", 1, push),
@@ -21,18 +29,18 @@ pub fn setup(it: &mut Interp) {
         ("concat", 1, concat),
         ("join", 1, join),
         ("reverse", 0, reverse),
-        ("indexOf", 1, index_of),
-        ("lastIndexOf", 1, last_index_of),
-        ("includes", 1, includes),
+        ("indexOf", 1, |it, c| search(it, c, 0)),
+        ("lastIndexOf", 1, |it, c| search(it, c, 1)),
+        ("includes", 1, |it, c| search(it, c, 2)),
         ("find", 1, |it, c| find_impl(it, c, false, false)),
         ("findIndex", 1, |it, c| find_impl(it, c, true, false)),
         ("findLast", 1, |it, c| find_impl(it, c, false, true)),
         ("findLastIndex", 1, |it, c| find_impl(it, c, true, true)),
-        ("filter", 1, filter),
-        ("map", 1, map),
-        ("forEach", 1, for_each),
-        ("some", 1, some),
-        ("every", 1, every),
+        ("filter", 1, |it, c| iterate(it, c, 2)),
+        ("map", 1, |it, c| iterate(it, c, 1)),
+        ("forEach", 1, |it, c| iterate(it, c, 0)),
+        ("some", 1, |it, c| iterate(it, c, 3)),
+        ("every", 1, |it, c| iterate(it, c, 4)),
         ("reduce", 1, |it, c| reduce_impl(it, c, false)),
         ("reduceRight", 1, |it, c| reduce_impl(it, c, true)),
         ("sort", 1, sort),
@@ -42,7 +50,7 @@ pub fn setup(it: &mut Interp) {
         ("at", 1, at),
         ("copyWithin", 2, copy_within),
         ("toString", 0, to_string),
-        ("toLocaleString", 0, to_string),
+        ("toLocaleString", 0, to_locale_string),
         ("toSorted", 1, to_sorted),
         ("toReversed", 0, to_reversed),
         ("toSpliced", 2, to_spliced),
@@ -107,168 +115,332 @@ pub fn setup(it: &mut Interp) {
     it.protos.as_mut().expect("realm").extra.insert("async_generator", agp);
 }
 
+// ---- spec helpers ----
+
+const MAX_SAFE: f64 = 9007199254740991.0;
+
+fn idx_key(k: f64) -> Key {
+    if k < 4294967295.0 {
+        Key::S(Rc::from((k as u64).to_string()))
+    } else {
+        Key::S(Rc::from(num_to_string(k)))
+    }
+}
+
+/// ToObject(this) and LengthOfArrayLike.
+fn obj_len(it: &mut Interp, c: &Call) -> Res<(Obj, f64)> {
+    let o = it.to_object(&c.this)?;
+    if let Class::Array(a) = &o.borrow().class {
+        return Ok((o.clone(), a.len() as f64));
+    }
+    let l = it.get_obj(&o, &Key::str("length"), &Value::Obj(o.clone()))?;
+    let n = to_integer(it.to_number(&l)?);
+    Ok((o, if n <= 0.0 { 0.0 } else { n.min(MAX_SAFE) }))
+}
+
+fn len_of(it: &mut Interp, v: &Value) -> Res<f64> {
+    if let Value::Obj(o) = v {
+        if let Class::Array(a) = &o.borrow().class {
+            return Ok(a.len() as f64);
+        }
+    }
+    let l = it.get_v(v, &Key::str("length"))?;
+    let n = to_integer(it.to_number(&l)?);
+    Ok(if n <= 0.0 { 0.0 } else { n.min(MAX_SAFE) })
+}
+
+/// HasProperty(o, k).
+fn has_k(it: &mut Interp, o: &Obj, k: f64) -> Res<bool> {
+    if let Class::Array(a) = &o.borrow().class {
+        let i = k as usize;
+        if i < a.len() && !is_hole(&a[i]) {
+            return Ok(true);
+        }
+    }
+    it.has_property(o, &idx_key(k))
+}
+
+/// Get(o, k).
+fn get_k(it: &mut Interp, o: &Obj, k: f64) -> Res {
+    if let Class::Array(a) = &o.borrow().class {
+        let i = k as usize;
+        if i < a.len() && !is_hole(&a[i]) {
+            return Ok(a[i].clone());
+        }
+    }
+    it.get_obj(o, &idx_key(k), &Value::Obj(o.clone()))
+}
+
+/// Set(o, key, v, true).
+fn set_key(it: &mut Interp, o: &Obj, key: Key, v: Value) -> Res<()> {
+    if !it.set_obj(o, key.clone(), v, &Value::Obj(o.clone()))? {
+        let n = super::object::key_name(&key);
+        return Err(it.error_ctl("TypeError", &format!("Cannot assign to read only property '{n}' of object")));
+    }
+    Ok(())
+}
+
+fn set_k(it: &mut Interp, o: &Obj, k: f64, v: Value) -> Res<()> {
+    let dense = o.borrow().elem_flags == ALL;
+    if let Class::Array(a) = &mut o.borrow_mut().class {
+        let i = k as usize;
+        if dense && i < a.len() && !is_hole(&a[i]) {
+            a[i] = v;
+            return Ok(());
+        }
+    }
+    set_key(it, o, idx_key(k), v)
+}
+
+fn set_len(it: &mut Interp, o: &Obj, n: f64) -> Res<()> {
+    set_key(it, o, Key::str("length"), Value::Num(n))
+}
+
+/// DeletePropertyOrThrow.
+fn del_k(it: &mut Interp, o: &Obj, k: f64) -> Res<()> {
+    if !it.delete_prop(o, &idx_key(k))? {
+        return it.type_error(&format!("Cannot delete property '{}' of object", num_to_string(k)));
+    }
+    Ok(())
+}
+
+/// CreateDataPropertyOrThrow(o, k, v).
+fn create_k(it: &mut Interp, o: &Obj, k: f64, v: Value) -> Res<()> {
+    {
+        let mut b = o.borrow_mut();
+        let ext = b.extensible && b.elem_flags == ALL;
+        if let Class::Array(a) = &mut b.class {
+            let i = k as usize;
+            if ext && (i as f64) == k && i < a.len() && !is_hole(&a[i]) {
+                a[i] = v;
+                return Ok(());
+            }
+            if ext && (i as f64) == k && i == a.len() && i < 50_000_000 {
+                a.push(v);
+                return Ok(());
+            }
+        }
+    }
+    create_key(it, o, idx_key(k), v)
+}
+
+fn create_key(it: &mut Interp, o: &Obj, key: Key, v: Value) -> Res<()> {
+    if let Class::Proxy { .. } = &o.borrow().class {
+    } else {
+        if let Some(view) = super::binary::view_of(o) {
+            if let Some(n) = super::binary::canonical_numeric(&key) {
+                if super::binary::valid_index(&view, n).is_none() {
+                    return it.type_error("Cannot define property on typed array");
+                }
+                return super::binary::ta_set_elem(it, o, n, &v);
+            }
+        }
+        let existing = it.own_prop(o, &key);
+        match existing {
+            Some(p) if p.flags & CONFIGURABLE == 0 && !(matches!(p.slot, Slot::Data(_)) && p.flags & (WRITABLE | ENUMERABLE) == WRITABLE | ENUMERABLE) => {
+                return it.type_error(&format!("Cannot redefine property: {}", super::object::key_name(&key)));
+            }
+            None if !o.borrow().extensible => {
+                return it.type_error(&format!("Cannot add property {}, object is not extensible", super::object::key_name(&key)));
+            }
+            _ => {}
+        }
+        it.define_data(o, key, v, ALL);
+        return Ok(());
+    }
+    let desc = it.new_object();
+    for (n, x) in [("value", v), ("writable", Value::Bool(true)), ("enumerable", Value::Bool(true)), ("configurable", Value::Bool(true))] {
+        it.define_data(&desc, Key::str(n), x, ALL);
+    }
+    let kv = it.key_to_value(&key);
+    let r = it.get_v(&Value::Obj(it.global.clone()), &Key::str("Reflect"))?;
+    let dp = it.get_v(&r, &Key::str("defineProperty"))?;
+    if !it.call(&dp, r, &[Value::Obj(o.clone()), kv, Value::Obj(desc)])?.truthy() {
+        return it.type_error("Cannot define property on proxy");
+    }
+    Ok(())
+}
+
+/// IsArray (sees through proxies).
+fn is_array_v(it: &mut Interp, v: &Value) -> Res<bool> {
+    let Value::Obj(o) = v else { return Ok(false) };
+    match &o.borrow().class {
+        Class::Array(_) => return Ok(true),
+        Class::Proxy { .. } => {}
+        _ => return Ok(false),
+    }
+    let t = match &o.borrow().class {
+        Class::Proxy { target, .. } => Some(target.clone()),
+        _ => None,
+    };
+    match t {
+        Some(t) => is_array_v(it, &Value::Obj(t)),
+        None => it.type_error("Cannot perform 'IsArray' on a proxy that has been revoked"),
+    }
+}
+
+fn array_create(it: &mut Interp, len: f64, proto: Option<Obj>) -> Res<Obj> {
+    if len > 4294967295.0 || len > 50_000_000.0 {
+        return Err(it.error_ctl("RangeError", "Invalid array length"));
+    }
+    let proto = proto.unwrap_or_else(|| it.protos().array.clone());
+    Ok(it.alloc(Object::new(Some(proto), Class::Array(vec![hole(); len as usize]))))
+}
+
+/// ArraySpeciesCreate.
+fn species_create(it: &mut Interp, o: &Obj, len: f64) -> Res<Obj> {
+    if !is_array_v(it, &Value::Obj(o.clone()))? {
+        return array_create(it, len, None);
+    }
+    let mut ctor = it.get_obj(o, &Key::str("constructor"), &Value::Obj(o.clone()))?;
+    if let Value::Obj(co) = &ctor {
+        let sp = it.wk().species.clone();
+        ctor = it.get_obj(co, &Key::Y(sp.0.id), &ctor.clone())?;
+        if matches!(ctor, Value::Null) {
+            ctor = Value::Undefined;
+        }
+    }
+    if ctor.is_undefined() {
+        return array_create(it, len, None);
+    }
+    if !super::binary::is_constructor(&ctor) {
+        return it.type_error("object.constructor[Symbol.species] is not a constructor");
+    }
+    match it.construct(&ctor, &[Value::Num(len)], None)? {
+        Value::Obj(r) => Ok(r),
+        _ => it.type_error("species constructor did not return an object"),
+    }
+}
+
+fn rel_index(it: &mut Interp, v: &Value, len: f64, default: f64) -> Res<f64> {
+    if v.is_undefined() {
+        return Ok(default);
+    }
+    let n = to_integer(it.to_number(v)?);
+    Ok(if n < 0.0 { (len + n).max(0.0) } else { n.min(len) })
+}
+
+fn callable(it: &mut Interp, f: &Value) -> Res<()> {
+    if matches!(f, Value::Obj(o) if o.is_callable()) {
+        Ok(())
+    } else {
+        let d = it.describe(f);
+        Err(it.error_ctl("TypeError", &format!("{d} is not a function")))
+    }
+}
+
+// ---- constructor and statics ----
+
 fn array_ctor(it: &mut Interp, c: &Call) -> Res {
     let proto = it.protos().array.clone();
-    let p = it.proto_from_call(c, &proto)?;
-    let items = if c.args.len() == 1 {
+    let p = match &c.new_target {
+        Some(nt) if !nt.ptr_eq(c.callee) => it.proto_from_call(c, &proto)?,
+        _ => proto,
+    };
+    if c.args.len() == 1 {
         if let Value::Num(n) = c.args[0] {
             if n < 0.0 || n != crate::math::trunc(n) || n > 4294967295.0 {
                 return Err(it.error_ctl("RangeError", "Invalid array length"));
             }
-            if n > 50_000_000.0 {
-                return Err(it.error_ctl("RangeError", "Invalid array length"));
-            }
-            vec![hole(); n as usize]
-        } else {
-            c.args.to_vec()
+            return Ok(Value::Obj(array_create(it, n, Some(p))?));
         }
-    } else {
-        c.args.to_vec()
-    };
-    Ok(Value::Obj(it.alloc(Object::new(Some(p), Class::Array(items)))))
+    }
+    Ok(Value::Obj(it.alloc(Object::new(Some(p), Class::Array(c.args.to_vec())))))
 }
 
 fn array_from(it: &mut Interp, c: &Call) -> Res {
+    let ctor = c.this.clone();
+    let mapfn = c.arg(1);
+    let mapping = !mapfn.is_undefined();
+    if mapping {
+        callable(it, &mapfn)?;
+    }
     let src = c.arg(0);
-    let map_fn = c.arg(1);
-    let this_arg = c.arg(2);
     let iter_key = Key::Y(it.wk().iterator.0.id);
-    let has_iter = !src.is_nullish() && !it.get_v(&src, &iter_key)?.is_nullish();
-    let items = if has_iter {
-        it.iter_to_vec(&src)?
-    } else if src.is_nullish() {
-        return it.type_error("undefined is not iterable");
-    } else {
-        it.array_like_to_vec(&src)?
-    };
-    let items = if map_fn.is_undefined() {
-        items
-    } else {
-        let mut out = Vec::with_capacity(items.len());
-        for (i, v) in items.into_iter().enumerate() {
-            out.push(it.call(&map_fn, this_arg.clone(), &[v, Value::Num(i as f64)])?);
-        }
-        out
-    };
-    // `Array.from` called on a subclass constructor
-    if let Value::Obj(ctor) = &c.this {
-        if !ctor.ptr_eq(c.callee) && ctor.is_callable() {
-            let o = it.construct(&c.this, &[], None)?;
-            if let Value::Obj(oo) = &o {
-                let mut b = oo.borrow_mut();
-                if let Class::Array(a) = &mut b.class {
-                    *a = items;
-                    drop(b);
-                    return Ok(o);
-                }
+    let method = super::binary::get_method(it, &src, &iter_key)?;
+    let is_ctor = super::binary::is_constructor(&ctor);
+    if let Some(m) = method {
+        let a = if is_ctor {
+            match it.construct(&ctor, &[], None)? {
+                Value::Obj(o) => o,
+                _ => return it.type_error("constructor did not return an object"),
             }
-        }
-    }
-    Ok(it.new_array(items))
-}
-
-// ---- helpers ----
-
-fn list(it: &mut Interp, c: &Call) -> Res<Vec<Value>> {
-    list_raw(it, c).map(unhole_vec)
-}
-
-/// Elements with holes kept (for the methods that skip missing elements).
-fn list_raw(it: &mut Interp, c: &Call) -> Res<Vec<Value>> {
-    if let Value::Obj(o) = &c.this {
-        if let Class::Array(a) = &o.borrow().class {
-            return Ok(a.clone());
-        }
-    }
-    if c.this.is_nullish() {
-        return it.type_error("Array.prototype method called on null or undefined");
-    }
-    it.array_like_to_vec(&c.this)
-}
-
-fn arr_len(c: &Call) -> Option<usize> {
-    if let Value::Obj(o) = &c.this {
-        if let Class::Array(a) = &o.borrow().class {
-            return Some(a.len());
-        }
-    }
-    None
-}
-
-fn rel(n: f64, len: usize) -> usize {
-    let n = to_integer(n);
-    if n < 0.0 { (len as f64 + n).max(0.0) as usize } else { n.min(len as f64) as usize }
-}
-
-fn rel_arg(it: &mut Interp, c: &Call, i: usize, len: usize, default: usize) -> Res<usize> {
-    match c.arg(i) {
-        Value::Undefined => Ok(default),
-        v => {
-            let n = it.to_number(&v)?;
-            Ok(rel(n, len))
-        }
-    }
-}
-
-fn check_fn(it: &mut Interp, v: &Value) -> Res<()> {
-    if matches!(v, Value::Obj(o) if o.is_callable()) {
-        Ok(())
-    } else {
-        let d = it.describe(v);
-        it.type_error(&format!("{d} is not a function"))
-    }
-}
-
-fn set_arr(this: &Value, items: Vec<Value>) {
-    if let Value::Obj(o) = this {
-        if let Class::Array(a) = &mut o.borrow_mut().class {
-            *a = items;
-        }
-    }
-}
-
-fn require_array(it: &mut Interp, c: &Call) -> Res<Obj> {
-    match &c.this {
-        Value::Obj(o) if matches!(o.borrow().class, Class::Array(_)) => Ok(o.clone()),
-        _ => it.type_error("operation requires an array"),
-    }
-}
-
-fn is_array(v: &Value) -> bool {
-    matches!(v, Value::Obj(o) if matches!(o.borrow().class, Class::Array(_)))
-}
-
-/// Run an Array-only mutator on an array-like receiver (`Array.prototype.splice.call(arguments)`,
-/// NodeList, plain objects with `length`): operate on a copy, then write elements and `length` back.
-fn generic_mutator(it: &mut Interp, c: &Call, f: fn(&mut Interp, &Call) -> Res) -> Res {
-    if c.this.is_nullish() {
-        return it.type_error("Array.prototype method called on null or undefined");
-    }
-    let items = it.array_like_to_vec(&c.this)?;
-    let old_len = items.len();
-    let tmp = it.new_array(items);
-    let r = f(it, &Call { this: tmp.clone(), args: c.args, callee: c.callee, new_target: None })?;
-    let new_items = match &tmp {
-        Value::Obj(o) => match &o.borrow().class {
-            Class::Array(a) => a.clone(),
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-    let new_len = new_items.len();
-    for (i, v) in new_items.into_iter().enumerate() {
-        if is_hole(&v) {
-            it.delete_v(&c.this, &Key::S(Rc::from(num_to_string(i as f64))))?;
         } else {
-            it.set_v(&c.this, Key::S(Rc::from(num_to_string(i as f64))), v)?;
+            array_create(it, 0.0, None)?
+        };
+        // fast path: a pristine array iterated by the built-in iterator
+        let iter = it.call(&m, src.clone(), &[])?;
+        if !matches!(iter, Value::Obj(_)) {
+            return it.type_error("Result of the Symbol.iterator method is not an object");
+        }
+        let next = it.get_v(&iter, &Key::str("next"))?;
+        let mut k = 0.0;
+        loop {
+            let r = it.call(&next, iter.clone(), &[])?;
+            if !matches!(r, Value::Obj(_)) {
+                return it.type_error("Iterator result is not an object");
+            }
+            if it.get_v(&r, &Key::str("done"))?.truthy() {
+                set_len(it, &a, k)?;
+                return Ok(Value::Obj(a));
+            }
+            let v = it.get_v(&r, &Key::str("value"))?;
+            let v = if mapping {
+                match it.call(&mapfn, c.arg(2), &[v, Value::Num(k)]) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        it.iter_close(&iter);
+                        return Err(e);
+                    }
+                }
+            } else {
+                v
+            };
+            if let Err(e) = create_k(it, &a, k, v) {
+                it.iter_close(&iter);
+                return Err(e);
+            }
+            k += 1.0;
         }
     }
-    for i in new_len..old_len {
-        it.delete_v(&c.this, &Key::S(Rc::from(num_to_string(i as f64))))?;
+    let src_o = Value::Obj(it.to_object(&src)?);
+    let len = len_of(it, &src_o)?;
+    let a = if is_ctor {
+        match it.construct(&ctor, &[Value::Num(len)], None)? {
+            Value::Obj(o) => o,
+            _ => return it.type_error("constructor did not return an object"),
+        }
+    } else {
+        array_create(it, len, None)?
+    };
+    let so = src_o.as_obj().expect("object").clone();
+    let mut k = 0.0;
+    while k < len {
+        let v = get_k(it, &so, k)?;
+        let v = if mapping { it.call(&mapfn, c.arg(2), &[v, Value::Num(k)])? } else { v };
+        create_k(it, &a, k, v)?;
+        k += 1.0;
     }
-    it.set_v(&c.this, Key::str("length"), Value::Num(new_len as f64))?;
-    let same = matches!((&r, &tmp), (Value::Obj(a), Value::Obj(b)) if a.ptr_eq(b));
-    Ok(if same { c.this.clone() } else { r })
+    set_len(it, &a, len)?;
+    Ok(Value::Obj(a))
+}
+
+fn array_of(it: &mut Interp, c: &Call) -> Res {
+    let len = c.args.len() as f64;
+    let ctor = c.this.clone();
+    let a = if super::binary::is_constructor(&ctor) {
+        match it.construct(&ctor, &[Value::Num(len)], None)? {
+            Value::Obj(o) => o,
+            _ => return it.type_error("constructor did not return an object"),
+        }
+    } else {
+        array_create(it, len, None)?
+    };
+    for (k, v) in c.args.iter().enumerate() {
+        create_k(it, &a, k as f64, v.clone())?;
+    }
+    set_len(it, &a, len)?;
+    Ok(Value::Obj(a))
 }
 
 // ---- mutators ----
@@ -276,401 +448,732 @@ fn generic_mutator(it: &mut Interp, c: &Call, f: fn(&mut Interp, &Call) -> Res) 
 fn push(it: &mut Interp, c: &Call) -> Res {
     if let Value::Obj(o) = &c.this {
         let mut b = o.borrow_mut();
-        if !b.extensible {
-            drop(b);
-            return it.type_error("Cannot add property, object is not extensible");
-        }
+        let ext = b.extensible && b.elem_flags == ALL;
         if let Class::Array(a) = &mut b.class {
-            a.extend(c.args.iter().cloned());
-            return Ok(Value::Num(a.len() as f64));
-        }
-    }
-    // generic array-like
-    let len = it.get_v(&c.this, &Key::str("length"))?;
-    let mut n = it.to_number(&len)?;
-    for v in c.args {
-        it.set_v(&c.this, Key::S(Rc::from(num_to_string(n))), v.clone())?;
-        n += 1.0;
-    }
-    it.set_v(&c.this, Key::str("length"), Value::Num(n))?;
-    Ok(Value::Num(n))
-}
-
-fn pop(it: &mut Interp, c: &Call) -> Res {
-    if !is_array(&c.this) {
-        return generic_mutator(it, c, pop);
-    }
-    let o = require_array(it, c)?;
-    if let Class::Array(a) = &mut o.borrow_mut().class {
-        return Ok(a.pop().unwrap_or(Value::Undefined));
-    }
-    Ok(Value::Undefined)
-}
-
-fn shift(it: &mut Interp, c: &Call) -> Res {
-    if !is_array(&c.this) {
-        return generic_mutator(it, c, shift);
-    }
-    let o = require_array(it, c)?;
-    if let Class::Array(a) = &mut o.borrow_mut().class {
-        if a.is_empty() {
-            return Ok(Value::Undefined);
-        }
-        return Ok(a.remove(0));
-    }
-    Ok(Value::Undefined)
-}
-
-fn unshift(it: &mut Interp, c: &Call) -> Res {
-    if !is_array(&c.this) {
-        return generic_mutator(it, c, unshift);
-    }
-    let o = require_array(it, c)?;
-    if let Class::Array(a) = &mut o.borrow_mut().class {
-        for (i, v) in c.args.iter().enumerate() {
-            a.insert(i, v.clone());
-        }
-        return Ok(Value::Num(a.len() as f64));
-    }
-    Ok(Value::Undefined)
-}
-
-fn splice(it: &mut Interp, c: &Call) -> Res {
-    if !is_array(&c.this) {
-        return generic_mutator(it, c, splice);
-    }
-    let o = require_array(it, c)?;
-    let len = arr_len(c).unwrap_or(0);
-    let start = rel_arg(it, c, 0, len, 0)?;
-    let del = if c.args.is_empty() {
-        0
-    } else if c.args.len() == 1 {
-        len - start
-    } else {
-        let n = it.arg_num(c, 1)?;
-        (to_integer(n).max(0.0) as usize).min(len - start)
-    };
-    let ins: Vec<Value> = c.args.iter().skip(2).cloned().collect();
-    let removed: Vec<Value> = if let Class::Array(a) = &mut o.borrow_mut().class {
-        a.splice(start..start + del, ins).collect()
-    } else {
-        Vec::new()
-    };
-    Ok(it.new_array(removed))
-}
-
-fn reverse(it: &mut Interp, c: &Call) -> Res {
-    if !is_array(&c.this) {
-        return generic_mutator(it, c, reverse);
-    }
-    let o = require_array(it, c)?;
-    if let Class::Array(a) = &mut o.borrow_mut().class {
-        a.reverse();
-    }
-    Ok(c.this.clone())
-}
-
-fn fill(it: &mut Interp, c: &Call) -> Res {
-    if !is_array(&c.this) {
-        return generic_mutator(it, c, fill);
-    }
-    let o = require_array(it, c)?;
-    let len = arr_len(c).unwrap_or(0);
-    let s = rel_arg(it, c, 1, len, 0)?;
-    let e = rel_arg(it, c, 2, len, len)?;
-    if let Class::Array(a) = &mut o.borrow_mut().class {
-        for i in s..e.min(a.len()) {
-            a[i] = c.arg(0);
-        }
-    }
-    Ok(c.this.clone())
-}
-
-fn copy_within(it: &mut Interp, c: &Call) -> Res {
-    if !is_array(&c.this) {
-        return generic_mutator(it, c, copy_within);
-    }
-    let o = require_array(it, c)?;
-    let len = arr_len(c).unwrap_or(0);
-    let target = rel_arg(it, c, 0, len, 0)?;
-    let s = rel_arg(it, c, 1, len, 0)?;
-    let e = rel_arg(it, c, 2, len, len)?;
-    if let Class::Array(a) = &mut o.borrow_mut().class {
-        let chunk: Vec<Value> = a[s.min(e)..e].to_vec();
-        for (i, v) in chunk.into_iter().enumerate() {
-            if target + i < a.len() {
-                a[target + i] = v;
+            if ext && a.len() + c.args.len() < 50_000_000 {
+                a.extend_from_slice(c.args);
+                return Ok(Value::Num(a.len() as f64));
             }
         }
     }
-    Ok(c.this.clone())
+    let (o, mut len) = obj_len(it, c)?;
+    if len + c.args.len() as f64 > MAX_SAFE {
+        return it.type_error("Pushing elements past 2^53-1 length");
+    }
+    for v in c.args {
+        set_key(it, &o, idx_key(len), v.clone())?;
+        len += 1.0;
+    }
+    set_len(it, &o, len)?;
+    Ok(Value::Num(len))
+}
+
+fn pop(it: &mut Interp, c: &Call) -> Res {
+    if let Value::Obj(o) = &c.this {
+        let mut b = o.borrow_mut();
+        let dense = b.elem_flags == ALL;
+        if let Class::Array(a) = &mut b.class {
+            if dense && a.last().is_some_and(|v| !is_hole(v)) {
+                return Ok(a.pop().unwrap_or(Value::Undefined));
+            }
+        }
+    }
+    let (o, len) = obj_len(it, c)?;
+    if len == 0.0 {
+        set_len(it, &o, 0.0)?;
+        return Ok(Value::Undefined);
+    }
+    let v = get_k(it, &o, len - 1.0)?;
+    del_k(it, &o, len - 1.0)?;
+    set_len(it, &o, len - 1.0)?;
+    Ok(v)
+}
+
+fn shift(it: &mut Interp, c: &Call) -> Res {
+    if let Value::Obj(o) = &c.this {
+        let mut b = o.borrow_mut();
+        let dense = b.elem_flags == ALL;
+        if let Class::Array(a) = &mut b.class {
+            if dense && !a.is_empty() && !a.iter().any(is_hole) {
+                return Ok(a.remove(0));
+            }
+        }
+    }
+    let (o, len) = obj_len(it, c)?;
+    if len == 0.0 {
+        set_len(it, &o, 0.0)?;
+        return Ok(Value::Undefined);
+    }
+    let first = get_k(it, &o, 0.0)?;
+    let mut k = 1.0;
+    while k < len {
+        if has_k(it, &o, k)? {
+            let v = get_k(it, &o, k)?;
+            set_key(it, &o, idx_key(k - 1.0), v)?;
+        } else {
+            del_k(it, &o, k - 1.0)?;
+        }
+        k += 1.0;
+    }
+    del_k(it, &o, len - 1.0)?;
+    set_len(it, &o, len - 1.0)?;
+    Ok(first)
+}
+
+fn unshift(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let n = c.args.len() as f64;
+    if n > 0.0 {
+        if len + n > MAX_SAFE {
+            return it.type_error("Unshift past 2^53-1 length");
+        }
+        let fast = matches!(&o.borrow().class, Class::Array(a) if !a.iter().any(is_hole)) && o.borrow().extensible && o.borrow().elem_flags == ALL;
+        if fast {
+            if let Class::Array(a) = &mut o.borrow_mut().class {
+                a.splice(0..0, c.args.iter().cloned());
+            }
+            return Ok(Value::Num(len + n));
+        }
+        let mut k = len;
+        while k > 0.0 {
+            if has_k(it, &o, k - 1.0)? {
+                let v = get_k(it, &o, k - 1.0)?;
+                set_key(it, &o, idx_key(k + n - 1.0), v)?;
+            } else {
+                del_k(it, &o, k + n - 1.0)?;
+            }
+            k -= 1.0;
+        }
+        for (j, v) in c.args.iter().enumerate() {
+            set_key(it, &o, idx_key(j as f64), v.clone())?;
+        }
+    }
+    set_len(it, &o, len + n)?;
+    Ok(Value::Num(len + n))
+}
+
+fn splice(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let start = rel_index(it, &c.arg(0), len, 0.0)?;
+    let items: Vec<Value> = c.args.iter().skip(2).cloned().collect();
+    let item_count = items.len() as f64;
+    let del = if c.args.is_empty() {
+        0.0
+    } else if c.args.len() == 1 {
+        len - start
+    } else {
+        to_integer(it.to_number(&c.arg(1))?).clamp(0.0, len - start)
+    };
+    if len + item_count - del > MAX_SAFE {
+        return it.type_error("Splice past 2^53-1 length");
+    }
+    let a = species_create(it, &o, del)?;
+    let mut k = 0.0;
+    while k < del {
+        if has_k(it, &o, start + k)? {
+            let v = get_k(it, &o, start + k)?;
+            create_k(it, &a, k, v)?;
+        }
+        k += 1.0;
+    }
+    set_len(it, &a, del)?;
+    if item_count < del {
+        let mut k = start;
+        while k < len - del {
+            let (from, to) = (k + del, k + item_count);
+            if has_k(it, &o, from)? {
+                let v = get_k(it, &o, from)?;
+                set_key(it, &o, idx_key(to), v)?;
+            } else {
+                del_k(it, &o, to)?;
+            }
+            k += 1.0;
+        }
+        let mut k = len;
+        while k > len - del + item_count {
+            del_k(it, &o, k - 1.0)?;
+            k -= 1.0;
+        }
+    } else if item_count > del {
+        let mut k = len - del;
+        while k > start {
+            let (from, to) = (k + del - 1.0, k + item_count - 1.0);
+            if has_k(it, &o, from)? {
+                let v = get_k(it, &o, from)?;
+                set_key(it, &o, idx_key(to), v)?;
+            } else {
+                del_k(it, &o, to)?;
+            }
+            k -= 1.0;
+        }
+    }
+    for (j, v) in items.into_iter().enumerate() {
+        set_key(it, &o, idx_key(start + j as f64), v)?;
+    }
+    set_len(it, &o, len - del + item_count)?;
+    Ok(Value::Obj(a))
+}
+
+fn reverse(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let dense = o.borrow().elem_flags == ALL;
+    if let Class::Array(a) = &mut o.borrow_mut().class {
+        if dense && !a.iter().any(is_hole) {
+            a.reverse();
+            return Ok(c.this.clone());
+        }
+    }
+    let middle = crate::math::floor(len / 2.0);
+    let mut lower = 0.0;
+    while lower != middle {
+        let upper = len - lower - 1.0;
+        let le = has_k(it, &o, lower)?;
+        let lv = if le { get_k(it, &o, lower)? } else { Value::Undefined };
+        let ue = has_k(it, &o, upper)?;
+        let uv = if ue { get_k(it, &o, upper)? } else { Value::Undefined };
+        match (le, ue) {
+            (true, true) => {
+                set_key(it, &o, idx_key(lower), uv)?;
+                set_key(it, &o, idx_key(upper), lv)?;
+            }
+            (false, true) => {
+                set_key(it, &o, idx_key(lower), uv)?;
+                del_k(it, &o, upper)?;
+            }
+            (true, false) => {
+                del_k(it, &o, lower)?;
+                set_key(it, &o, idx_key(upper), lv)?;
+            }
+            _ => {}
+        }
+        lower += 1.0;
+    }
+    Ok(Value::Obj(o))
+}
+
+fn fill(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let mut k = rel_index(it, &c.arg(1), len, 0.0)?;
+    let fin = rel_index(it, &c.arg(2), len, len)?;
+    while k < fin {
+        set_k(it, &o, k, c.arg(0))?;
+        k += 1.0;
+    }
+    Ok(Value::Obj(o))
+}
+
+fn copy_within(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let mut to = rel_index(it, &c.arg(0), len, 0.0)?;
+    let mut from = rel_index(it, &c.arg(1), len, 0.0)?;
+    let fin = rel_index(it, &c.arg(2), len, len)?;
+    let mut count = (fin - from).min(len - to);
+    let dir = if from < to && to < from + count {
+        from += count - 1.0;
+        to += count - 1.0;
+        -1.0
+    } else {
+        1.0
+    };
+    while count > 0.0 {
+        if has_k(it, &o, from)? {
+            let v = get_k(it, &o, from)?;
+            set_key(it, &o, idx_key(to), v)?;
+        } else {
+            del_k(it, &o, to)?;
+        }
+        from += dir;
+        to += dir;
+        count -= 1.0;
+    }
+    Ok(Value::Obj(o))
 }
 
 // ---- accessors ----
 
 fn slice(it: &mut Interp, c: &Call) -> Res {
-    let items = list_raw(it, c)?;
-    let len = items.len();
-    let s = rel_arg(it, c, 0, len, 0)?;
-    let e = rel_arg(it, c, 1, len, len)?;
-    Ok(it.new_array(if s < e { items[s..e].to_vec() } else { Vec::new() }))
+    let (o, len) = obj_len(it, c)?;
+    let mut k = rel_index(it, &c.arg(0), len, 0.0)?;
+    let fin = rel_index(it, &c.arg(1), len, len)?;
+    let count = (fin - k).max(0.0);
+    let a = species_create(it, &o, count)?;
+    let mut n = 0.0;
+    while k < fin {
+        if has_k(it, &o, k)? {
+            let v = get_k(it, &o, k)?;
+            create_k(it, &a, n, v)?;
+        }
+        k += 1.0;
+        n += 1.0;
+    }
+    set_len(it, &a, n)?;
+    Ok(Value::Obj(a))
 }
 
 fn concat(it: &mut Interp, c: &Call) -> Res {
-    let mut out = list_raw(it, c)?;
-    for a in c.args {
-        match a {
-            Value::Obj(o) if o.is_array() => {
-                let raw = match &o.borrow().class {
-                    Class::Array(v) => Some(v.clone()),
-                    _ => None,
+    let o = it.to_object(&c.this)?;
+    let a = species_create(it, &o, 0.0)?;
+    let spread_sym = it.wk_sym("isConcatSpreadable");
+    let mut n = 0.0;
+    let mut items = vec![Value::Obj(o)];
+    items.extend_from_slice(c.args);
+    for e in items {
+        let spreadable = match &e {
+            Value::Obj(eo) => {
+                let s = match &spread_sym {
+                    Some(sym) => it.get_obj(eo, &Key::Y(sym.0.id), &e)?,
+                    None => Value::Undefined,
                 };
-                match raw {
-                    Some(v) => out.extend(v),
-                    None => out.extend(it.array_like_to_vec(a)?),
-                }
+                if s.is_undefined() { is_array_v(it, &e)? } else { s.truthy() }
             }
-            v => out.push(v.clone()),
+            _ => false,
+        };
+        if spreadable {
+            let eo = e.as_obj().expect("object").clone();
+            let len = len_of(it, &e)?;
+            if n + len > MAX_SAFE {
+                return it.type_error("Concat past 2^53-1 length");
+            }
+            let mut k = 0.0;
+            while k < len {
+                if has_k(it, &eo, k)? {
+                    let v = get_k(it, &eo, k)?;
+                    create_k(it, &a, n, v)?;
+                }
+                n += 1.0;
+                k += 1.0;
+            }
+        } else {
+            if n >= MAX_SAFE {
+                return it.type_error("Concat past 2^53-1 length");
+            }
+            create_k(it, &a, n, e)?;
+            n += 1.0;
         }
     }
-    Ok(it.new_array(out))
+    set_len(it, &a, n)?;
+    Ok(Value::Obj(a))
 }
 
 fn join(it: &mut Interp, c: &Call) -> Res {
-    let items = list(it, c)?;
+    let (o, len) = obj_len(it, c)?;
     let sep: JsStr = match c.arg(0) {
         Value::Undefined => Rc::from(","),
         v => it.to_str(&v)?,
     };
-    // cycle protection
-    if let Value::Obj(o) = &c.this {
-        let id = o.id();
-        if it.join_stack.contains(&id) {
-            return Ok(Value::str(""));
-        }
-        it.join_stack.push(id);
+    // cycle protection (as browsers do)
+    let id = o.id();
+    if it.join_stack.contains(&id) {
+        return Ok(Value::str(""));
     }
-    let mut out = String::new();
-    let mut err = None;
-    for (i, v) in items.iter().enumerate() {
-        if i > 0 {
-            out.push_str(&sep);
-        }
-        if !v.is_nullish() {
-            match it.to_str(v) {
-                Ok(s) => out.push_str(&s),
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
+    it.join_stack.push(id);
+    let r = (|| -> Res<String> {
+        let mut out = String::new();
+        let mut k = 0.0;
+        while k < len {
+            if k > 0.0 {
+                out.push_str(&sep);
+            }
+            let v = get_k(it, &o, k)?;
+            if !v.is_nullish() {
+                out.push_str(&it.to_str(&v)?);
+            }
+            k += 1.0;
+            if out.len() > it.max_string_len {
+                return Err(it.error_ctl("RangeError", "Invalid string length"));
             }
         }
-    }
-    if let Value::Obj(_) = &c.this {
-        it.join_stack.pop();
-    }
-    if let Some(e) = err {
-        return Err(e);
-    }
-    Ok(Value::string(out))
+        Ok(out)
+    })();
+    it.join_stack.pop();
+    Ok(Value::string(r?))
 }
 
 fn to_string(it: &mut Interp, c: &Call) -> Res {
-    let j = it.get_v(&c.this, &Key::str("join"))?;
-    if j.as_obj().is_some_and(|o| o.is_callable()) {
-        it.call(&j, c.this.clone(), &[])
+    let o = it.to_object(&c.this)?;
+    let j = it.get_obj(&o, &Key::str("join"), &Value::Obj(o.clone()))?;
+    if j.as_obj().is_some_and(|f| f.is_callable()) {
+        it.call(&j, Value::Obj(o), &[])
     } else {
-        Ok(Value::str("[object Array]"))
+        let op = it.protos().object.clone();
+        let ts = it.get_obj(&op, &Key::str("toString"), &Value::Obj(op.clone()))?;
+        it.call(&ts, Value::Obj(o), &[])
     }
 }
 
-fn index_of(it: &mut Interp, c: &Call) -> Res {
-    let items = list_raw(it, c)?;
-    let from = rel_arg(it, c, 1, items.len(), 0)?;
+fn to_locale_string(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let id = o.id();
+    if it.join_stack.contains(&id) {
+        return Ok(Value::str(""));
+    }
+    it.join_stack.push(id);
+    let r = (|| -> Res<String> {
+        let mut out = String::new();
+        let mut k = 0.0;
+        while k < len {
+            if k > 0.0 {
+                out.push(',');
+            }
+            let v = get_k(it, &o, k)?;
+            if !v.is_nullish() {
+                let f = it.get_v(&v, &Key::str("toLocaleString"))?;
+                let r = it.call(&f, v, &[])?;
+                out.push_str(&it.to_str(&r)?);
+            }
+            k += 1.0;
+        }
+        Ok(out)
+    })();
+    it.join_stack.pop();
+    Ok(Value::string(r?))
+}
+
+/// indexOf / lastIndexOf / includes. mode: 0 indexOf, 1 lastIndexOf, 2 includes
+fn search(it: &mut Interp, c: &Call, mode: u8) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let none = if mode == 2 { Value::Bool(false) } else { Value::Num(-1.0) };
+    if len == 0.0 {
+        return Ok(none);
+    }
     let t = c.arg(0);
-    for (i, v) in items.iter().enumerate().skip(from) {
-        if strict_equals(v, &t) {
-            return Ok(Value::Num(i as f64));
+    if mode == 1 {
+        let n = if c.args.len() > 1 { to_integer(it.to_number(&c.arg(1))?) } else { len - 1.0 };
+        if n == f64::NEG_INFINITY {
+            return Ok(none);
+        }
+        let mut k = if n >= 0.0 { n.min(len - 1.0) } else { len + n };
+        while k >= 0.0 {
+            if has_k(it, &o, k)? {
+                let v = get_k(it, &o, k)?;
+                if strict_equals(&v, &t) {
+                    return Ok(Value::Num(k + 0.0));
+                }
+            }
+            k -= 1.0;
+        }
+        return Ok(none);
+    }
+    let n = to_integer(it.to_number(&c.arg(1))?);
+    if n == f64::INFINITY {
+        return Ok(none);
+    }
+    let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
+    // fast path: dense array, no holes
+    if let Class::Array(a) = &o.borrow().class {
+        if a.len() as f64 == len && !a.iter().any(is_hole) {
+            for (i, v) in a.iter().enumerate().skip(k as usize) {
+                if if mode == 2 { same_value_zero(v, &t) } else { strict_equals(v, &t) } {
+                    return Ok(if mode == 2 { Value::Bool(true) } else { Value::Num(i as f64) });
+                }
+            }
+            return Ok(none);
         }
     }
-    Ok(Value::Num(-1.0))
-}
-
-fn last_index_of(it: &mut Interp, c: &Call) -> Res {
-    let items = list(it, c)?;
-    let t = c.arg(0);
-    let from = if c.args.len() > 1 {
-        let n = to_integer(it.arg_num(c, 1)?);
-        if n < 0.0 { items.len() as f64 + n } else { n.min(items.len() as f64 - 1.0) }
-    } else {
-        items.len() as f64 - 1.0
-    };
-    if from < 0.0 {
-        return Ok(Value::Num(-1.0));
-    }
-    for i in (0..=from as usize).rev() {
-        if strict_equals(&items[i], &t) {
-            return Ok(Value::Num(i as f64));
+    while k < len {
+        if mode == 2 {
+            let v = get_k(it, &o, k)?;
+            if same_value_zero(&v, &t) {
+                return Ok(Value::Bool(true));
+            }
+        } else if has_k(it, &o, k)? {
+            let v = get_k(it, &o, k)?;
+            if strict_equals(&v, &t) {
+                return Ok(Value::Num(k + 0.0));
+            }
         }
+        k += 1.0;
     }
-    Ok(Value::Num(-1.0))
-}
-
-fn includes(it: &mut Interp, c: &Call) -> Res {
-    let items = list(it, c)?;
-    let from = rel_arg(it, c, 1, items.len(), 0)?;
-    let t = c.arg(0);
-    Ok(Value::Bool(items.iter().skip(from).any(|v| same_value_zero(v, &t))))
+    Ok(none)
 }
 
 fn at(it: &mut Interp, c: &Call) -> Res {
-    let items = list(it, c)?;
-    let n = to_integer(it.arg_num(c, 0)?);
-    let i = if n < 0.0 { items.len() as f64 + n } else { n };
-    if i < 0.0 || i >= items.len() as f64 {
+    let (o, len) = obj_len(it, c)?;
+    let r = to_integer(it.to_number(&c.arg(0))?);
+    let k = if r >= 0.0 { r } else { len + r };
+    if k < 0.0 || k >= len {
         return Ok(Value::Undefined);
     }
-    Ok(items[i as usize].clone())
+    get_k(it, &o, k)
 }
 
 // ---- iteration ----
 
+/// find / findIndex / findLast / findLastIndex
 fn find_impl(it: &mut Interp, c: &Call, want_index: bool, from_end: bool) -> Res {
-    let items = list(it, c)?;
+    let (o, len) = obj_len(it, c)?;
     let f = c.arg(0);
-    check_fn(it, &f)?;
-    let this_arg = c.arg(1);
-    let n = items.len();
-    for k in 0..n {
-        let i = if from_end { n - 1 - k } else { k };
-        let v = items[i].clone();
-        if it.call(&f, this_arg.clone(), &[v.clone(), Value::Num(i as f64), c.this.clone()])?.truthy() {
-            return Ok(if want_index { Value::Num(i as f64) } else { v });
+    callable(it, &f)?;
+    let ov = Value::Obj(o.clone());
+    let mut s = 0.0;
+    while s < len {
+        let k = if from_end { len - 1.0 - s } else { s };
+        let v = get_k(it, &o, k)?;
+        if it.call(&f, c.arg(1), &[v.clone(), Value::Num(k), ov.clone()])?.truthy() {
+            return Ok(if want_index { Value::Num(k) } else { v });
         }
+        s += 1.0;
     }
     Ok(if want_index { Value::Num(-1.0) } else { Value::Undefined })
 }
 
-fn filter(it: &mut Interp, c: &Call) -> Res {
-    let items = list_raw(it, c)?;
+/// forEach / map / filter / some / every. mode: 0 forEach, 1 map, 2 filter, 3 some, 4 every
+fn iterate(it: &mut Interp, c: &Call, mode: u8) -> Res {
+    let (o, len) = obj_len(it, c)?;
     let f = c.arg(0);
-    check_fn(it, &f)?;
-    let mut out = Vec::new();
-    for (i, v) in items.into_iter().enumerate() {
-        if is_hole(&v) {
-            continue;
+    callable(it, &f)?;
+    let a = match mode {
+        1 => Some(species_create(it, &o, len)?),
+        2 => Some(species_create(it, &o, 0.0)?),
+        _ => None,
+    };
+    let ov = Value::Obj(o.clone());
+    let mut to = 0.0;
+    let mut k = 0.0;
+    while k < len {
+        if has_k(it, &o, k)? {
+            let v = get_k(it, &o, k)?;
+            let r = it.call(&f, c.arg(1), &[v.clone(), Value::Num(k), ov.clone()])?;
+            match mode {
+                1 => create_k(it, a.as_ref().expect("array"), k, r)?,
+                2 => {
+                    if r.truthy() {
+                        create_k(it, a.as_ref().expect("array"), to, v)?;
+                        to += 1.0;
+                    }
+                }
+                3 if r.truthy() => return Ok(Value::Bool(true)),
+                4 if !r.truthy() => return Ok(Value::Bool(false)),
+                _ => {}
+            }
         }
-        if it.call(&f, c.arg(1), &[v.clone(), Value::Num(i as f64), c.this.clone()])?.truthy() {
-            out.push(v);
-        }
+        k += 1.0;
     }
-    Ok(it.new_array(out))
-}
-
-fn map(it: &mut Interp, c: &Call) -> Res {
-    let items = list_raw(it, c)?;
-    let f = c.arg(0);
-    check_fn(it, &f)?;
-    let mut out = Vec::with_capacity(items.len());
-    for (i, v) in items.into_iter().enumerate() {
-        if is_hole(&v) {
-            out.push(v);
-            continue;
-        }
-        out.push(it.call(&f, c.arg(1), &[v, Value::Num(i as f64), c.this.clone()])?);
-    }
-    Ok(it.new_array(out))
-}
-
-fn for_each(it: &mut Interp, c: &Call) -> Res {
-    let items = list_raw(it, c)?;
-    let f = c.arg(0);
-    check_fn(it, &f)?;
-    for (i, v) in items.into_iter().enumerate() {
-        if is_hole(&v) {
-            continue;
-        }
-        it.call(&f, c.arg(1), &[v, Value::Num(i as f64), c.this.clone()])?;
-    }
-    Ok(Value::Undefined)
-}
-
-fn some(it: &mut Interp, c: &Call) -> Res {
-    let items = list_raw(it, c)?;
-    let f = c.arg(0);
-    check_fn(it, &f)?;
-    for (i, v) in items.into_iter().enumerate() {
-        if is_hole(&v) {
-            continue;
-        }
-        if it.call(&f, c.arg(1), &[v, Value::Num(i as f64), c.this.clone()])?.truthy() {
-            return Ok(Value::Bool(true));
-        }
-    }
-    Ok(Value::Bool(false))
-}
-
-fn every(it: &mut Interp, c: &Call) -> Res {
-    let items = list_raw(it, c)?;
-    let f = c.arg(0);
-    check_fn(it, &f)?;
-    for (i, v) in items.into_iter().enumerate() {
-        if is_hole(&v) {
-            continue;
-        }
-        if !it.call(&f, c.arg(1), &[v, Value::Num(i as f64), c.this.clone()])?.truthy() {
-            return Ok(Value::Bool(false));
-        }
-    }
-    Ok(Value::Bool(true))
+    Ok(match mode {
+        1 | 2 => Value::Obj(a.expect("array")),
+        3 => Value::Bool(false),
+        4 => Value::Bool(true),
+        _ => Value::Undefined,
+    })
 }
 
 fn reduce_impl(it: &mut Interp, c: &Call, right: bool) -> Res {
-    let mut items = list_raw(it, c)?;
+    let (o, len) = obj_len(it, c)?;
     let f = c.arg(0);
-    check_fn(it, &f)?;
-    let n = items.len();
-    let idx: Vec<usize> = if right { (0..n).rev().filter(|&i| !is_hole(&items[i])).collect() } else { (0..n).filter(|&i| !is_hole(&items[i])).collect() };
-    let mut iter = idx.into_iter();
-    let mut acc = if c.args.len() > 1 {
-        c.args[1].clone()
+    callable(it, &f)?;
+    if len == 0.0 && c.args.len() < 2 {
+        return it.type_error("Reduce of empty array with no initial value");
+    }
+    let idx = |s: f64| if right { len - 1.0 - s } else { s };
+    let mut s = 0.0;
+    let mut acc = if c.args.len() >= 2 {
+        c.arg(1)
     } else {
-        match iter.next() {
-            Some(i) => core::mem::replace(&mut items[i], Value::Undefined),
+        let mut found = None;
+        while found.is_none() && s < len {
+            let k = idx(s);
+            if has_k(it, &o, k)? {
+                found = Some(get_k(it, &o, k)?);
+            }
+            s += 1.0;
+        }
+        match found {
+            Some(v) => v,
             None => return it.type_error("Reduce of empty array with no initial value"),
         }
     };
-    for i in iter {
-        let v = items[i].clone();
-        acc = it.call(&f, Value::Undefined, &[acc, v, Value::Num(i as f64), c.this.clone()])?;
+    let ov = Value::Obj(o.clone());
+    while s < len {
+        let k = idx(s);
+        if has_k(it, &o, k)? {
+            let v = get_k(it, &o, k)?;
+            acc = it.call(&f, Value::Undefined, &[acc, v, Value::Num(k), ov.clone()])?;
+        }
+        s += 1.0;
     }
     Ok(acc)
 }
 
-// ---- sort ----
+fn flatten_into(it: &mut Interp, target: &Obj, source: &Obj, source_len: f64, start: f64, depth: f64, mapper: Option<(&Value, &Value)>) -> Res<f64> {
+    let mut ti = start;
+    let mut si = 0.0;
+    while si < source_len {
+        if has_k(it, source, si)? {
+            let mut e = get_k(it, source, si)?;
+            if let Some((f, this)) = mapper {
+                e = it.call(f, this.clone(), &[e, Value::Num(si), Value::Obj(source.clone())])?;
+            }
+            if depth > 0.0 && is_array_v(it, &e)? {
+                it.check_stack()?;
+                let eo = e.as_obj().expect("array").clone();
+                let el = len_of(it, &e)?;
+                ti = flatten_into(it, target, &eo, el, ti, depth - 1.0, None)?;
+            } else {
+                if ti >= MAX_SAFE {
+                    return it.type_error("Flat past 2^53-1 length");
+                }
+                create_k(it, target, ti, e)?;
+                ti += 1.0;
+            }
+        }
+        si += 1.0;
+    }
+    Ok(ti)
+}
 
-pub fn sort_values(it: &mut Interp, items: Vec<Value>, cmp: &Value) -> Res<Vec<Value>> {
+fn flat(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let depth = if c.arg(0).is_undefined() { 1.0 } else { to_integer(it.to_number(&c.arg(0))?).max(0.0) };
+    let a = species_create(it, &o, 0.0)?;
+    flatten_into(it, &a, &o, len, 0.0, depth, None)?;
+    Ok(Value::Obj(a))
+}
+
+fn flat_map(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let f = c.arg(0);
+    callable(it, &f)?;
+    let a = species_create(it, &o, 0.0)?;
+    let this = c.arg(1);
+    flatten_into(it, &a, &o, len, 0.0, 1.0, Some((&f, &this)))?;
+    Ok(Value::Obj(a))
+}
+
+// ---- sorting and copies ----
+
+/// SortCompare: `None` comparator compares strings by UTF-16 code units, undefined last.
+fn sort_values(it: &mut Interp, vals: Vec<Value>, cmp: &Value) -> Res<Vec<Value>> {
     let mut undef = 0;
-    let mut vals: Vec<Value> = Vec::with_capacity(items.len());
-    for v in items {
+    let mut keyed = Vec::with_capacity(vals.len());
+    for v in vals {
         if v.is_undefined() {
             undef += 1;
+        } else if cmp.is_undefined() {
+            let s = it.to_str(&v)?;
+            keyed.push((Some(s), v));
         } else {
-            vals.push(v);
+            keyed.push((None, v));
         }
-    }
-    // pre-stringify for default comparison
-    let mut keyed: Vec<(Option<JsStr>, Value)> = Vec::with_capacity(vals.len());
-    for v in vals {
-        let k = if cmp.is_undefined() { Some(it.to_str(&v)?) } else { None };
-        keyed.push((k, v));
     }
     let sorted = merge_sort(it, keyed, cmp)?;
     let mut out: Vec<Value> = sorted.into_iter().map(|x| x.1).collect();
-    for _ in 0..undef {
-        out.push(Value::Undefined);
-    }
+    out.extend(core::iter::repeat_n(Value::Undefined, undef));
     Ok(out)
+}
+
+fn check_cmp(it: &mut Interp, cmp: &Value) -> Res<()> {
+    if !cmp.is_undefined() && !matches!(cmp, Value::Obj(o) if o.is_callable()) {
+        return it.type_error("The comparison function must be either a function or undefined");
+    }
+    Ok(())
+}
+
+fn sort(it: &mut Interp, c: &Call) -> Res {
+    let cmp = c.arg(0);
+    check_cmp(it, &cmp)?;
+    let (o, len) = obj_len(it, c)?;
+    let mut vals = Vec::new();
+    let mut k = 0.0;
+    while k < len {
+        if has_k(it, &o, k)? {
+            vals.push(get_k(it, &o, k)?);
+        }
+        k += 1.0;
+    }
+    let n = vals.len() as f64;
+    let sorted = sort_values(it, vals, &cmp)?;
+    for (j, v) in sorted.into_iter().enumerate() {
+        set_k(it, &o, j as f64, v)?;
+    }
+    let mut j = n;
+    while j < len {
+        del_k(it, &o, j)?;
+        j += 1.0;
+    }
+    Ok(Value::Obj(o))
+}
+
+fn to_sorted(it: &mut Interp, c: &Call) -> Res {
+    let cmp = c.arg(0);
+    check_cmp(it, &cmp)?;
+    let (o, len) = obj_len(it, c)?;
+    let a = array_create(it, len, None)?;
+    let mut vals = Vec::new();
+    let mut k = 0.0;
+    while k < len {
+        vals.push(get_k(it, &o, k)?);
+        k += 1.0;
+    }
+    let sorted = sort_values(it, vals, &cmp)?;
+    for (j, v) in sorted.into_iter().enumerate() {
+        create_k(it, &a, j as f64, v)?;
+    }
+    Ok(Value::Obj(a))
+}
+
+fn to_reversed(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let a = array_create(it, len, None)?;
+    let mut k = 0.0;
+    while k < len {
+        let v = get_k(it, &o, len - k - 1.0)?;
+        create_k(it, &a, k, v)?;
+        k += 1.0;
+    }
+    Ok(Value::Obj(a))
+}
+
+fn to_spliced(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let start = rel_index(it, &c.arg(0), len, 0.0)?;
+    let items: Vec<Value> = c.args.iter().skip(2).cloned().collect();
+    let skip = if c.args.is_empty() {
+        0.0
+    } else if c.args.len() == 1 {
+        len - start
+    } else {
+        to_integer(it.to_number(&c.arg(1))?).clamp(0.0, len - start)
+    };
+    let new_len = len + items.len() as f64 - skip;
+    if new_len > MAX_SAFE {
+        return it.type_error("toSpliced past 2^53-1 length");
+    }
+    let a = array_create(it, new_len, None)?;
+    let mut i = 0.0;
+    let mut r = start + skip;
+    while i < start {
+        let v = get_k(it, &o, i)?;
+        create_k(it, &a, i, v)?;
+        i += 1.0;
+    }
+    for v in items {
+        create_k(it, &a, i, v)?;
+        i += 1.0;
+    }
+    while i < new_len {
+        let v = get_k(it, &o, r)?;
+        create_k(it, &a, i, v)?;
+        i += 1.0;
+        r += 1.0;
+    }
+    Ok(Value::Obj(a))
+}
+
+fn with(it: &mut Interp, c: &Call) -> Res {
+    let (o, len) = obj_len(it, c)?;
+    let r = to_integer(it.to_number(&c.arg(0))?);
+    let idx = if r >= 0.0 { r } else { len + r };
+    if idx >= len || idx < 0.0 {
+        return Err(it.error_ctl("RangeError", "Invalid index"));
+    }
+    let a = array_create(it, len, None)?;
+    let mut k = 0.0;
+    while k < len {
+        let v = if k == idx { c.arg(1) } else { get_k(it, &o, k)? };
+        create_k(it, &a, k, v)?;
+        k += 1.0;
+    }
+    Ok(Value::Obj(a))
 }
 
 fn compare(it: &mut Interp, a: &(Option<JsStr>, Value), b: &(Option<JsStr>, Value), cmp: &Value) -> Res<bool> {
@@ -692,7 +1195,6 @@ fn merge_sort(it: &mut Interp, mut v: Vec<(Option<JsStr>, Value)>, cmp: &Value) 
         return Ok(v);
     }
     if n <= 8 {
-        // insertion sort
         for i in 1..n {
             let mut j = i;
             while j > 0 && compare(it, &v[j - 1], &v[j], cmp)? {
@@ -723,98 +1225,6 @@ fn merge_sort(it: &mut Interp, mut v: Vec<(Option<JsStr>, Value)>, cmp: &Value) 
         }
     }
     Ok(out)
-}
-
-fn sort(it: &mut Interp, c: &Call) -> Res {
-    if !is_array(&c.this) {
-        return generic_mutator(it, c, sort);
-    }
-    let cmp = c.arg(0);
-    if !cmp.is_undefined() {
-        check_fn(it, &cmp)?;
-    }
-    let items = list(it, c)?;
-    let sorted = sort_values(it, items, &cmp)?;
-    set_arr(&c.this, sorted);
-    Ok(c.this.clone())
-}
-
-fn to_sorted(it: &mut Interp, c: &Call) -> Res {
-    let cmp = c.arg(0);
-    let items = list(it, c)?;
-    let sorted = sort_values(it, items, &cmp)?;
-    Ok(it.new_array(sorted))
-}
-
-fn to_reversed(it: &mut Interp, c: &Call) -> Res {
-    let mut items = list(it, c)?;
-    items.reverse();
-    Ok(it.new_array(items))
-}
-
-fn to_spliced(it: &mut Interp, c: &Call) -> Res {
-    let mut items = list(it, c)?;
-    let len = items.len();
-    let start = rel_arg(it, c, 0, len, 0)?;
-    let del = if c.args.is_empty() {
-        0
-    } else if c.args.len() == 1 {
-        len - start
-    } else {
-        (to_integer(it.arg_num(c, 1)?).max(0.0) as usize).min(len - start)
-    };
-    let ins: Vec<Value> = c.args.iter().skip(2).cloned().collect();
-    items.splice(start..start + del, ins);
-    Ok(it.new_array(items))
-}
-
-fn with(it: &mut Interp, c: &Call) -> Res {
-    let mut items = list(it, c)?;
-    let n = to_integer(it.arg_num(c, 0)?);
-    let i = if n < 0.0 { items.len() as f64 + n } else { n };
-    if i < 0.0 || i >= items.len() as f64 {
-        return Err(it.error_ctl("RangeError", "Invalid index"));
-    }
-    items[i as usize] = c.arg(1);
-    Ok(it.new_array(items))
-}
-
-fn flatten(it: &mut Interp, items: Vec<Value>, depth: f64, out: &mut Vec<Value>) -> Res<()> {
-    it.check_stack()?;
-    for v in items {
-        match &v {
-            Value::Obj(o) if o.is_array() && depth >= 1.0 => {
-                let inner = it.array_like_to_vec(&v)?;
-                flatten(it, inner, depth - 1.0, out)?;
-            }
-            _ => out.push(v),
-        }
-    }
-    Ok(())
-}
-
-fn flat(it: &mut Interp, c: &Call) -> Res {
-    let items = list(it, c)?;
-    let depth = match c.arg(0) {
-        Value::Undefined => 1.0,
-        v => to_integer(it.to_number(&v)?),
-    };
-    let mut out = Vec::new();
-    flatten(it, items, depth, &mut out)?;
-    Ok(it.new_array(out))
-}
-
-fn flat_map(it: &mut Interp, c: &Call) -> Res {
-    let items = list(it, c)?;
-    let f = c.arg(0);
-    check_fn(it, &f)?;
-    let mut mapped = Vec::new();
-    for (i, v) in items.into_iter().enumerate() {
-        mapped.push(it.call(&f, c.arg(1), &[v, Value::Num(i as f64), c.this.clone()])?);
-    }
-    let mut out = Vec::new();
-    flatten(it, mapped, 1.0, &mut out)?;
-    Ok(it.new_array(out))
 }
 
 // ---- iterators ----

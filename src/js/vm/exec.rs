@@ -1412,6 +1412,13 @@ impl Interp {
                     let v = Self::pop(f);
                     return Ok(Some(Step::Await(v)));
                 }
+                Op::ImportCallOpts => {
+                    let o = Self::pop(f);
+                    let s = Self::pop(f);
+                    let referrer = code.source.as_ref().and_then(|(src, _)| self.module_url_of(src));
+                    let v = self.dynamic_import_opts(&s, &o, referrer)?;
+                    f.stack.push(v);
+                }
                 Op::ImportCall => {
                     let s = Self::pop(f);
                     let referrer = code.source.as_ref().and_then(|(src, _)| self.module_url_of(src));

@@ -145,10 +145,11 @@ impl Interp {
         match &ob.class {
             Class::Array(a) => {
                 if let Some(i) = key.as_index() {
-                    return a.get(i).filter(|v| !is_hole(v)).map(|v| Prop { slot: Slot::Data(v.clone()), flags: ALL });
-                }
-                if matches!(key, Key::S(s) if &**s == "length") {
-                    return Some(Prop { slot: Slot::Data(Value::Num(a.len() as f64)), flags: WRITABLE });
+                    if let Some(v) = a.get(i).filter(|v| !is_hole(v)) {
+                        return Some(Prop { slot: Slot::Data(v.clone()), flags: ob.elem_flags });
+                    }
+                } else if matches!(key, Key::S(s) if &**s == "length") {
+                    return Some(Prop { slot: Slot::Data(Value::Num(a.len() as f64)), flags: ob.elem_flags & WRITABLE });
                 }
             }
             Class::Typed(v) => {
@@ -197,15 +198,22 @@ impl Interp {
     /// Define or overwrite a data property (no checks).
     pub fn define_data(&self, o: &Obj, key: Key, v: Value, flags: u8) {
         let mut ob = o.borrow_mut();
+        let has_props = !ob.props.is_empty();
         if let Class::Array(a) = &mut ob.class {
             if let Some(i) = key.as_index() {
                 if i < a.len() {
                     a[i] = v;
+                    if has_props {
+                        ob.props.remove(&key);
+                    }
                     return;
                 }
                 if i < MAX_ARRAY_LEN && i <= a.len() + 10_000_000 {
                     a.resize(i, hole());
                     a.push(v);
+                    if has_props {
+                        ob.props.remove(&key);
+                    }
                     return;
                 }
             }
@@ -213,6 +221,13 @@ impl Interp {
                 if let Value::Num(n) = v {
                     let n = (n as usize).min(MAX_ARRAY_LEN);
                     a.resize(n, hole());
+                    if has_props {
+                        for k in ob.props.keys() {
+                            if k.as_index().is_some_and(|i| i >= n) {
+                                ob.props.remove(&k);
+                            }
+                        }
+                    }
                 }
                 return;
             }
@@ -253,12 +268,20 @@ impl Interp {
         let mut out = Vec::new();
         match &ob.class {
             Class::Array(a) => {
-                for (i, v) in a.iter().enumerate() {
-                    if !is_hole(v) {
-                        out.push(Key::S(Rc::from(i.to_string())));
-                    }
+                let pk = ob.props.keys();
+                let extra: Vec<usize> = pk.iter().filter_map(|k| k.as_index()).collect();
+                let mut idx: Vec<usize> = a.iter().enumerate().filter(|(_, v)| !is_hole(v)).map(|(i, _)| i).collect();
+                if !extra.is_empty() {
+                    idx.extend(extra);
+                    idx.sort_unstable();
+                    idx.dedup();
+                }
+                for i in idx {
+                    out.push(Key::S(Rc::from(i.to_string())));
                 }
                 out.push(Key::str("length"));
+                out.extend(pk.into_iter().filter(|k| k.as_index().is_none()));
+                return Ok(out);
             }
             Class::Str(s) => {
                 for i in 0..u16_len(s) {
@@ -293,12 +316,18 @@ impl Interp {
             }
         }
         let mut ob = o.borrow_mut();
+        let ef = ob.elem_flags;
         if let Class::Array(a) = &mut ob.class {
             if let Some(i) = key.as_index() {
-                if i < a.len() {
+                if i < a.len() && !is_hole(&a[i]) {
+                    if ef & CONFIGURABLE == 0 {
+                        return Ok(false);
+                    }
                     a[i] = hole();
+                    return Ok(true);
                 }
-                return Ok(true);
+            } else if matches!(key, Key::S(s) if &**s == "length") {
+                return Ok(false);
             }
         }
         if let Some(p) = ob.props.get(key) {
@@ -583,10 +612,11 @@ impl Interp {
         }
         if let (Value::Obj(o), Value::Num(n)) = (base, k) {
             let mut ob = o.borrow_mut();
+            let writable = ob.elem_flags & WRITABLE != 0;
             if let Class::Array(a) = &mut ob.class {
                 let i = *n as usize;
-                if i as f64 == *n {
-                    if i < a.len() {
+                if i as f64 == *n && writable {
+                    if i < a.len() && !is_hole(&a[i]) {
                         a[i] = v;
                         return Ok(true);
                     }

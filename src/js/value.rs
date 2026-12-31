@@ -307,11 +307,13 @@ pub struct Object {
     pub props: PropMap,
     pub class: Class,
     pub extensible: bool,
+    /// Attributes shared by the dense elements of an `Array` (frozen/sealed arrays).
+    pub elem_flags: u8,
 }
 
 impl Object {
     pub fn new(proto: Option<Obj>, class: Class) -> Object {
-        Object { proto, props: PropMap::default(), class, extensible: true }
+        Object { proto, props: PropMap::default(), class, extensible: true, elem_flags: ALL }
     }
 }
 

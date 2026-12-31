@@ -627,6 +627,10 @@ impl<'a> Checker<'a> {
                 self.expr(x, cx)
             }
             Expr::OptChain(x) | Expr::Paren(x) | Expr::Await(x) | Expr::ImportCall(x) => self.expr(x, cx),
+            Expr::ImportCallOpts(a, b) => {
+                self.expr(a, cx)?;
+                self.expr(b, cx)
+            }
             Expr::Seq(es) => {
                 for x in es {
                     self.expr(x, cx)?;
@@ -984,7 +988,7 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool, into_arrows: bool) -> b
         Expr::Class(c) => c.superclass.as_ref().is_some_and(|s| w(s)) || c.members.iter().any(|m| matches!(&m.key, PropKey::Computed(e) if w(e))),
         Expr::Unary(_, x) | Expr::OptChain(x) | Expr::Paren(x) | Expr::Await(x) | Expr::ImportCall(x) | Expr::SuperMember(x) => w(x),
         Expr::Update { target, .. } => w(target),
-        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => w(a) || w(b),
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) | Expr::ImportCallOpts(a, b) => w(a) || w(b),
         Expr::Assign(_, p, v) => pat_any(p, &mut w) || w(v),
         Expr::Cond(a, b, c) => w(a) || w(b) || w(c),
         Expr::Call { callee, args, .. } => w(callee) || args.iter().any(|a| match a {

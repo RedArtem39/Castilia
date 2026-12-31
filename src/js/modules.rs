@@ -222,6 +222,42 @@ impl Interp {
         Ok(Value::Obj(p))
     }
 
+    /// `import(spec, options)`: invalid options reject the promise.
+    pub fn dynamic_import_opts(&mut self, spec: &Value, opts: &Value, referrer: Option<String>) -> Res {
+        let check = (|| -> Res<()> {
+            self.to_str(spec)?;
+            if opts.is_undefined() {
+                return Ok(());
+            }
+            let Value::Obj(o) = opts else { return Err(self.error_ctl("TypeError", "The second argument to import() must be an object")) };
+            let with = self.get_obj(o, &Key::str("with"), opts)?;
+            if with.is_undefined() {
+                return Ok(());
+            }
+            let Value::Obj(w) = &with else { return Err(self.error_ctl("TypeError", "The 'with' option of import() must be an object")) };
+            for k in self.own_keys(w)? {
+                if let Key::S(_) = k {
+                    if self.own_prop_mut(w, &k)?.is_some_and(|p| p.flags & ENUMERABLE != 0) {
+                        let v = self.get_obj(w, &k, &with)?;
+                        if !matches!(v, Value::Str(_)) {
+                            return Err(self.error_ctl("TypeError", "Import attribute values must be strings"));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        match check {
+            Ok(()) => self.dynamic_import_from(spec, referrer),
+            Err(Ctl::Throw(e)) => {
+                let p = self.new_promise();
+                self.reject_promise(&p, e);
+                Ok(Value::Obj(p))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn current_module_url(&self) -> String {
         self.module_urls.last().cloned().unwrap_or_else(|| self.dom.base_url.clone())
     }

@@ -457,6 +457,10 @@ impl Analysis {
             Expr::Function(f) => self.func(f),
             Expr::Class(c) => self.class(c),
             Expr::Unary(_, x) | Expr::Await(x) | Expr::Paren(x) | Expr::OptChain(x) | Expr::SuperMember(x) | Expr::ImportCall(x) => self.expr(x, nested),
+            Expr::ImportCallOpts(a, b) => {
+                self.expr(a, nested);
+                self.expr(b, nested);
+            }
             Expr::Update { target, .. } => self.expr(target, nested),
             Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
                 self.expr(a, nested);
@@ -1874,6 +1878,11 @@ impl Compiler {
             Expr::ImportCall(spec) => {
                 self.expr(spec)?;
                 self.emit(Op::ImportCall);
+            }
+            Expr::ImportCallOpts(spec, opts) => {
+                self.expr(spec)?;
+                self.expr(opts)?;
+                self.emit(Op::ImportCallOpts);
             }
             Expr::ImportMeta => {
                 self.emit(Op::ImportMeta);

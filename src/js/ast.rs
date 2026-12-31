@@ -217,6 +217,8 @@ pub enum Expr {
     SuperMember(Box<Expr>),
     SuperDot(JsStr),
     ImportCall(Box<Expr>),
+    /// `import(specifier, options)`
+    ImportCallOpts(Box<Expr>, Box<Expr>),
     ImportMeta,
     /// Parenthesised expression (needed to tell `(a, b) => x` and `(a) = 1` apart).
     Paren(Box<Expr>),

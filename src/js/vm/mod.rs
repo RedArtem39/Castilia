@@ -200,6 +200,7 @@ pub enum Op {
     YieldStar(u32, u32),
     Await,
     ImportCall,
+    ImportCallOpts,
     RequireObjectCoercible,
     Debugger,
 }

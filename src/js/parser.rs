@@ -685,7 +685,23 @@ impl<'i> Parser<'i> {
             return Ok(Stmt::Import { source, specs: Vec::new() });
         }
         let mut specs = Vec::new();
-        if let Tok::Ident(_) = &self.tok.tok {
+        // phase imports: `import source x from "m"`, `import defer * as ns from "m"`
+        if self.is_kw("source") && matches!(self.peek()?.tok, Tok::Ident(_)) {
+            self.advance()?;
+            if self.is_kw("from") && matches!(self.peek()?.tok, Tok::Str(_)) {
+                let n = self.name("source");
+                self.declare_let(n, VarKind::Const);
+                specs.push(ImportSpec::Default(n));
+            } else {
+                let n = self.binding_ident()?;
+                self.declare_let(n, VarKind::Const);
+                specs.push(ImportSpec::Default(n));
+            }
+        } else if self.is_kw("defer") && matches!(self.peek()?.tok, Tok::Punct(ref p) if &**p == "*") {
+            self.advance()?;
+        }
+        if !specs.is_empty() {
+        } else if let Tok::Ident(_) = &self.tok.tok {
             if !self.is_kw("from") || matches!(self.peek()?.tok, Tok::Ident(ref f) if &**f == "from") {
                 let n = self.binding_ident()?;
                 self.declare_let(n, VarKind::Const);
@@ -1831,8 +1847,10 @@ impl<'i> Parser<'i> {
                         if self.is_punct("...") {
                             return self.err("import() does not take spread arguments");
                         }
-                        self.assignment()?;
+                        let o = self.assignment()?;
                         self.eat_punct(",")?;
+                        self.expect_punct(")")?;
+                        return Ok(Expr::ImportCallOpts(Box::new(e), Box::new(o)));
                     }
                     self.expect_punct(")")?;
                     Ok(Expr::ImportCall(Box::new(e)))
