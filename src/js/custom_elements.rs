@@ -969,13 +969,21 @@ pub fn setup(it: &mut Interp) {
     it.define_data(&g, Key::str("__setCustomStates"), Value::Obj(f), HIDDEN);
     // `new Document()`: an empty document of its own
     let dp = it.protos().document.clone();
-    it.make_ctor("Document", 0, |it, c| {
+    let dc = it.make_ctor("Document", 0, |it, c| {
         if c.new_target.is_none() {
             return it.type_error("Failed to construct 'Document': Please use the 'new' operator.");
         }
         let id = it.dom()?.push(NodeKind::Document, None);
         Ok(it.wrap(id))
     }, &dp);
+    it.def_method(&dc, "parseHTMLUnsafe", 1, |it, c| {
+        let src = it.arg_str(c, 0)?.to_string();
+        let parsed = crate::html::parse(&src);
+        let d = it.dom()?;
+        let doc = d.push(NodeKind::Document, None);
+        super::iframe::copy_parsed(d, &parsed, parsed.root, doc);
+        Ok(it.wrap(doc))
+    });
     let g = it.global.clone();
     let f = it.new_native("__emptyDocument", 0, |it, _| {
         let id = it.dom()?.push(NodeKind::Document, None);
@@ -1036,6 +1044,15 @@ pub const CE_PRELUDE: &str = r#"
   function isShadowInclusiveDescendant(n, host) { let c = n; while (c) { if (c === host) return true; const r = c.getRootNode(); c = c.parentNode || (r && r.host) || null; if (c === n) break; } return false; }
   IP.checkValidity = function () { need(this); const ok = this.validity.valid; if (!ok && this.willValidate) { this.__target.dispatchEvent(new Event('invalid', { cancelable: true })); return false; } return true; };
   IP.reportValidity = function () { return this.checkValidity(); };
+  // <template shadowrootmode> reflection
+  const TP = G.HTMLTemplateElement && G.HTMLTemplateElement.prototype;
+  if (TP) {
+    Object.defineProperty(TP, 'shadowRootMode', { configurable: true, enumerable: true, get() { const v = (this.getAttribute('shadowrootmode') || '').toLowerCase(); return v === 'open' || v === 'closed' ? v : ''; }, set(v) { this.setAttribute('shadowrootmode', String(v)); } });
+    for (const [k, a] of [['shadowRootDelegatesFocus', 'shadowrootdelegatesfocus'], ['shadowRootClonable', 'shadowrootclonable'], ['shadowRootSerializable', 'shadowrootserializable']]) {
+      Object.defineProperty(TP, k, { configurable: true, enumerable: true, get() { return this.hasAttribute(a); }, set(v) { if (v) this.setAttribute(a, ''); else this.removeAttribute(a); } });
+    }
+    Object.defineProperty(TP, 'shadowRootCustomElementRegistry', { configurable: true, enumerable: true, get() { return this.getAttribute('shadowrootcustomelementregistry'); }, set(v) { this.setAttribute('shadowrootcustomelementregistry', String(v)); } });
+  }
   // ShadowRoot.styleSheets and StyleSheet.disabled
   if (G.ShadowRoot && G.__sheetFor) Object.defineProperty(G.ShadowRoot.prototype, 'styleSheets', { configurable: true, enumerable: true, get() { const list = Array.from(this.querySelectorAll('style, link[rel~="stylesheet" i]'), (n) => G.__sheetFor(n)).filter(Boolean); list.item = (i) => list[i] ?? null; return list; } });
   if (G.CSSStyleSheet && G.__setSheetText) {

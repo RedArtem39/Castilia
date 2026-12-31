@@ -311,6 +311,25 @@ fn assigned_slot(it: &mut Interp, c: &Call) -> Res {
     }
 }
 
+fn set_html_unsafe(it: &mut Interp, id: NodeId, src: &str) -> Res<()> {
+    let from = it.dom()?.nodes.len();
+    it.dom_set_inner_html(id, src)?;
+    let d = it.dom()?;
+    let before: Vec<NodeId> = d.shadow_roots.values().copied().collect();
+    crate::html::attach_declarative_from(d, from);
+    let new_roots: Vec<NodeId> = d.shadow_roots.values().copied().filter(|r| !before.contains(r)).collect();
+    it.dom.dirty = true;
+    it.dom.version += 1;
+    for r in new_roots {
+        let kids = it.dom()?.nodes[r].children.clone();
+        for k in kids {
+            it.ce_inserted(k);
+        }
+        it.slots_changed_at(r);
+    }
+    Ok(())
+}
+
 pub fn setup(it: &mut Interp) {
     let fragment = it.protos().extra.get("fragment").cloned().expect("fragment proto");
     let sr = it.alloc(Object::new(Some(fragment), Class::Plain));
@@ -396,6 +415,37 @@ pub fn setup(it: &mut Interp) {
             it.dom.version += 1;
             it.slots_changed_at(slot);
             Ok(Value::Undefined)
+        });
+    }
+    for p in [it.protos().element.clone(), sr.clone()] {
+        it.def_method(&p, "setHTMLUnsafe", 1, |it, c| {
+            let id = it.this_node(c)?;
+            let src = it.arg_str(c, 0)?.to_string();
+            set_html_unsafe(it, id, &src)?;
+            Ok(Value::Undefined)
+        });
+        it.def_method(&p, "getHTML", 0, |it, c| {
+            let id = it.this_node(c)?;
+            let opts = c.arg(0);
+            let mut ser = false;
+            let mut list: Vec<NodeId> = Vec::new();
+            if matches!(opts, Value::Obj(_)) {
+                ser = it.get_str(&opts, "serializableShadowRoots")?.truthy();
+                let l = it.get_str(&opts, "shadowRoots")?;
+                if !l.is_nullish() {
+                    for v in it.iter_to_vec(&l)? {
+                        if let Some(n) = it.opt_node(&v)? {
+                            list.push(n);
+                        }
+                    }
+                }
+            } else if !opts.is_nullish() {
+                return it.type_error("Failed to execute 'getHTML': The provided value is not of type 'GetHTMLOptions'.");
+            }
+            let d = it.dom()?;
+            let include = |r: NodeId| (ser && d.shadow_info.get(&r).is_some_and(|i| i.serializable)) || list.contains(&r);
+            let s = crate::html::serialize_inner_with_shadows(d, id, &include);
+            Ok(Value::string(s))
         });
     }
     let node = it.protos().node.clone();
