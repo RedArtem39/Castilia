@@ -137,6 +137,8 @@ pub struct DomState {
     pub write_buffers: BTreeMap<NodeId, String>,
     /// Base URL of the child document whose scripts or subframes are being processed.
     pub frame_base: Option<String>,
+    /// Number of `window[i]` entries set on each document's window.
+    pub frame_counts: BTreeMap<NodeId, usize>,
     /// Cascade recomputations in this task and in total (both capped; stale styles are used beyond).
     pub style_recomputes: (u32, u32),
 }
@@ -190,6 +192,7 @@ impl Default for DomState {
             main_global: None,
             write_buffers: BTreeMap::new(),
             frame_base: None,
+            frame_counts: BTreeMap::new(),
             style_recomputes: (0, 0),
         }
     }

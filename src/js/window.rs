@@ -807,7 +807,8 @@ fn node_style(it: &mut Interp, id: usize) -> Option<Rc<crate::css::Style>> {
         let fresh = it.dom.composed_cache.as_ref().is_some_and(|c| c.0 == version);
         if !fresh {
             let doc = it.dom().ok()?;
-            let c = crate::shadow::compose(doc)?;
+            let links = it.dom.style_sources.clone();
+            let c = crate::shadow::compose_with(doc, links.as_ref().map(|s| &s.0))?;
             let sheet = if c.scoped.is_empty() { sheet.clone() } else { Rc::new(crate::css::with_scoped(&sheet, &c.scoped)) };
             it.dom.composed_cache = Some((version, Rc::new((c.doc, sheet))));
         }

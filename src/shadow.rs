@@ -170,7 +170,7 @@ pub fn all_assignments(doc: &Document) -> alloc::collections::BTreeMap<NodeId, V
 }
 
 /// Collect the style text of one shadow tree: adopted sheets, then `<style>` elements.
-fn tree_css(doc: &Document, root: NodeId) -> String {
+fn tree_css(doc: &Document, root: NodeId, links: Option<&alloc::collections::BTreeMap<NodeId, String>>) -> String {
     let mut css = String::new();
     if let Some(text) = doc.adopted_css.get(&root) {
         css.push_str(text);
@@ -178,6 +178,15 @@ fn tree_css(doc: &Document, root: NodeId) -> String {
     }
     let mut stack: Vec<NodeId> = doc.nodes[root].children.iter().rev().copied().collect();
     while let Some(id) = stack.pop() {
+        if doc.nodes[id].tag() == Some("link")
+            && doc.nodes[id].attribute("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet")))
+        {
+            if let Some(text) = doc.sheet_override.get(&id).or_else(|| links.and_then(|l| l.get(&id))) {
+                css.push_str(text);
+                css.push('\n');
+            }
+            continue;
+        }
         if doc.nodes[id].tag() == Some("style") {
             let text = doc.sheet_override.get(&id).cloned().unwrap_or_else(|| doc.text_content(id).unwrap_or_default());
             css.push_str(&text);
@@ -193,6 +202,11 @@ fn tree_css(doc: &Document, root: NodeId) -> String {
 }
 
 pub fn compose(doc: &Document) -> Option<Composed> {
+    compose_with(doc, None)
+}
+
+/// Like [`compose`], with the loaded text of `<link rel=stylesheet>` elements.
+pub fn compose_with(doc: &Document, links: Option<&alloc::collections::BTreeMap<NodeId, String>>) -> Option<Composed> {
     if doc.shadow_roots.is_empty() {
         return None;
     }
@@ -200,7 +214,7 @@ pub fn compose(doc: &Document) -> Option<Composed> {
     let mut scoped = Vec::new();
     let assignments = all_assignments(doc);
     for (&host, &root) in &doc.shadow_roots {
-        let css = tree_css(doc, root);
+        let css = tree_css(doc, root, links);
         if !css.trim().is_empty() {
             scoped.push((root, css));
         }

@@ -639,7 +639,7 @@ impl Page {
             ui.focus = self.runtime.focused();
             self.document.ui.set(ui);
         }
-        let composed = crate::shadow::compose(&self.document);
+        let composed = crate::shadow::compose_with(&self.document, Some(&self.link_css));
         let doc = match &composed {
             Some(c) => &c.doc,
             None => &self.document,

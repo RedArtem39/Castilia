@@ -1023,6 +1023,18 @@ pub const CE_PRELUDE: &str = r#"
   function isShadowInclusiveDescendant(n, host) { let c = n; while (c) { if (c === host) return true; const r = c.getRootNode(); c = c.parentNode || (r && r.host) || null; if (c === n) break; } return false; }
   IP.checkValidity = function () { need(this); const ok = this.validity.valid; if (!ok && this.willValidate) { this.__target.dispatchEvent(new Event('invalid', { cancelable: true })); return false; } return true; };
   IP.reportValidity = function () { return this.checkValidity(); };
+  // ShadowRoot.styleSheets and StyleSheet.disabled
+  if (G.ShadowRoot && G.__sheetFor) Object.defineProperty(G.ShadowRoot.prototype, 'styleSheets', { configurable: true, enumerable: true, get() { const list = Array.from(this.querySelectorAll('style, link[rel~="stylesheet" i]'), (n) => G.__sheetFor(n)).filter(Boolean); list.item = (i) => list[i] ?? null; return list; } });
+  if (G.CSSStyleSheet && G.__setSheetText) {
+    Object.defineProperty(G.CSSStyleSheet.prototype, 'disabled', { configurable: true, enumerable: true,
+      get() { return !!this.__dis; },
+      set(v) {
+        v = !!v; if (v === !!this.__dis) return;
+        if (this._own) { if (v) { const r = this.cssRules; Object.defineProperty(this, '__keep', { value: r, writable: true, configurable: true }); G.__setSheetText(this._own, ''); this._stamp = G.__sheetStamp(this._own); } else { G.__setSheetText(this._own, Array.from(this.__keep || [], (x) => x.cssText).join('\n')); this._stamp = G.__sheetStamp(this._own); } }
+        Object.defineProperty(this, '__dis', { value: v, writable: true, configurable: true });
+        if (!this._own && this._touch) this._touch();
+      } });
+  }
   // ARIA reflection on Element (AriaMixin)
   const EP = G.Element && G.Element.prototype;
   if (EP) {

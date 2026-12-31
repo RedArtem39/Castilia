@@ -108,8 +108,40 @@ impl Interp {
             self.dom.child_windows.remove(&fr.doc);
             self.dom.child_envs.remove(&fr.doc);
             self.define_data(&fr.window, Key::str("closed"), Value::Bool(true), ALL);
+            self.refresh_frame_indices();
             self.dom.dirty = true;
             self.dom.version += 1;
+        }
+    }
+
+    /// `window[i]` and `window.length` of every window with frames: its child frames in tree order.
+    pub fn refresh_frame_indices(&mut self) {
+        let Ok(d) = self.dom() else { return };
+        let main = d.root;
+        let mut docs: Vec<NodeId> = vec![main];
+        docs.extend(self.dom.child_windows.keys().copied());
+        for doc in docs {
+            let win = if doc == main { self.main_window() } else { match self.dom.child_windows.get(&doc) { Some(w) => w.clone(), None => continue } };
+            let mut list = Vec::new();
+            let mut stack = vec![doc];
+            while let Some(x) = stack.pop() {
+                if let Some(f) = self.dom.frames.get(&x) {
+                    list.push(f.window.clone());
+                }
+                stack.extend(d.nodes[x].children.iter().rev().copied().filter(|&c| d.nodes[c].kind != NodeKind::Fragment));
+            }
+            let old = self.dom.frame_counts.get(&doc).copied().unwrap_or(0);
+            if old == 0 && list.is_empty() {
+                continue;
+            }
+            for i in 0..old {
+                let _ = self.delete_prop(&win, &Key::str(&alloc::format!("{i}")));
+            }
+            for (i, w) in list.iter().enumerate() {
+                self.define_data(&win, Key::str(&alloc::format!("{i}")), Value::Obj(w.clone()), CONFIGURABLE | ENUMERABLE);
+            }
+            self.define_data(&win, Key::str("length"), Value::Num(list.len() as f64), ALL);
+            self.dom.frame_counts.insert(doc, list.len());
         }
     }
 
@@ -195,6 +227,7 @@ impl Interp {
         self.dom.child_envs.insert(doc, env.clone());
         self.dom.frames.insert(el, Frame { doc, window: window.clone(), env, url: url.clone() });
         self.dom.frame_ready.insert(doc, "loading");
+        self.refresh_frame_indices();
         self.dom.dirty = true;
         self.dom.version += 1;
         // custom elements, nested frames and scripts of the new document
