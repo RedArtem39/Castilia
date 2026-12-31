@@ -138,6 +138,22 @@ pub fn host_of(doc: &Document, node: NodeId) -> Option<NodeId> {
 pub fn all_assignments(doc: &Document) -> alloc::collections::BTreeMap<NodeId, Vec<NodeId>> {
     let mut out = alloc::collections::BTreeMap::new();
     for (&host, &root) in &doc.shadow_roots {
+        assign_tree(doc, host, root, &mut out);
+    }
+    out
+}
+
+/// The slots of the shadow tree `root` (of `host`) with their assigned nodes.
+pub fn tree_assignments(doc: &Document, root: NodeId) -> alloc::collections::BTreeMap<NodeId, Vec<NodeId>> {
+    let mut out = alloc::collections::BTreeMap::new();
+    if let Some(&host) = doc.shadow_host.get(&root) {
+        assign_tree(doc, host, root, &mut out);
+    }
+    out
+}
+
+fn assign_tree(doc: &Document, host: NodeId, root: NodeId, out: &mut alloc::collections::BTreeMap<NodeId, Vec<NodeId>>) {
+    {
         let manual = doc.shadow_info.get(&root).is_some_and(|i| i.manual);
         let slots = slots_in_tree(doc, root);
         let mut lists: Vec<Vec<NodeId>> = slots.iter().map(|_| Vec::new()).collect();
@@ -166,7 +182,6 @@ pub fn all_assignments(doc: &Document) -> alloc::collections::BTreeMap<NodeId, V
             out.insert(s, l);
         }
     }
-    out
 }
 
 /// Collect the style text of one shadow tree: adopted sheets, then `<style>` elements.

@@ -114,7 +114,9 @@ pub struct DomState {
     /// Flat tree copy and scoped sheet used by `getComputedStyle` when shadow trees exist.
     pub composed_cache: Option<(u64, Rc<(crate::dom::Document, Rc<crate::css::StyleSheet>)>)>,
     /// Slot assignments seen by the last `slotchange` check (non-empty lists only).
-    pub slot_snapshot: BTreeMap<NodeId, Vec<NodeId>>,
+    pub slot_snapshot: BTreeMap<NodeId, (NodeId, Vec<NodeId>)>,
+    /// Slots signalled since the last `slotchange` delivery.
+    pub signal_slots: Vec<NodeId>,
     pub slot_check_queued: bool,
     /// Custom element names defined with `disabledFeatures` containing "shadow".
     pub ce_disabled_shadow: Vec<String>,
@@ -180,6 +182,7 @@ impl Default for DomState {
             node_style_cache: (u64::MAX, BTreeMap::new()),
             composed_cache: None,
             slot_snapshot: BTreeMap::new(),
+            signal_slots: Vec::new(),
             slot_check_queued: false,
             ce_disabled_shadow: Vec::new(),
             ce: Default::default(),

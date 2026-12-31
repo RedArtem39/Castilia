@@ -278,7 +278,6 @@ pub fn attach_shadow(it: &mut Interp, id: NodeId, init: &Value) -> Res<NodeId> {
     }
     it.dom.dirty = true;
     it.dom.version += 1;
-    it.slots_maybe_changed();
     Ok(frag)
 }
 
@@ -395,7 +394,7 @@ pub fn setup(it: &mut Interp) {
             d.manual_slots.retain(|_, l| !l.is_empty());
             it.dom.dirty = true;
             it.dom.version += 1;
-            it.slots_maybe_changed();
+            it.slots_changed_at(slot);
             Ok(Value::Undefined)
         });
     }
@@ -426,16 +425,82 @@ pub fn setup(it: &mut Interp) {
 impl Interp {
     /// Note that slot assignments may have changed; `slotchange` fires from a microtask.
     pub fn slots_maybe_changed(&mut self) {
+        // whole-document recheck (used where the mutation site is unknown)
         let Some(d) = self.doc() else { return };
         if d.shadow_roots.is_empty() && self.dom.slot_snapshot.is_empty() {
             return;
         }
-        if self.dom.slot_check_queued {
+        let roots: Vec<NodeId> = d.shadow_roots.values().copied().collect();
+        let mut stale: Vec<NodeId> = self.dom.slot_snapshot.values().map(|v| v.0).collect();
+        stale.retain(|r| !roots.contains(r));
+        for r in roots.into_iter().chain(stale) {
+            self.assign_slottables_for_tree(r);
+        }
+    }
+
+    /// A mutation at `node` (a child list or attribute change) may change slot assignments of the
+    /// shadow tree `node` is in and of the tree `node` hosts ("assign slottables for a tree").
+    pub fn slots_changed_at(&mut self, node: NodeId) {
+        let Some(d) = self.doc() else { return };
+        if d.shadow_roots.is_empty() && self.dom.slot_snapshot.is_empty() {
             return;
         }
-        self.dom.slot_check_queued = true;
-        let f = self.new_native_data("", 0, check_slotchange, Value::Undefined, false);
-        self.microtasks.push_back(Job::Call(Value::Obj(f), Value::Undefined, Vec::new()));
+        let r = d.root_of(node);
+        let mut roots = Vec::new();
+        if d.is_shadow_root(r) {
+            roots.push(r);
+        }
+        if let Some(&sr) = d.shadow_roots.get(&node) {
+            roots.push(sr);
+        }
+        // slots that left their tree (removed with a subtree)
+        for (_, (root, _)) in self.dom.slot_snapshot.iter() {
+            if !roots.contains(root) && !d.is_shadow_root(*root) {
+                roots.push(*root);
+            }
+        }
+        let gone: Vec<NodeId> = self.dom.slot_snapshot.iter().filter(|(s, (root, _))| d.root_of(**s) != *root).map(|(_, (root, _))| *root).collect();
+        for g in gone {
+            if !roots.contains(&g) {
+                roots.push(g);
+            }
+        }
+        for r in roots {
+            self.assign_slottables_for_tree(r);
+        }
+    }
+
+    fn assign_slottables_for_tree(&mut self, root: NodeId) {
+        let Some(d) = self.doc() else { return };
+        let now = crate::shadow::tree_assignments(d, root);
+        let mut changed = Vec::new();
+        for (s, l) in &now {
+            let before = self.dom.slot_snapshot.get(s).map(|v| v.1.as_slice()).unwrap_or(&[]);
+            if before != l.as_slice() {
+                changed.push(*s);
+            }
+        }
+        for (s, (r, l)) in self.dom.slot_snapshot.iter() {
+            if *r == root && !now.contains_key(s) && !l.is_empty() {
+                changed.push(*s);
+            }
+        }
+        self.dom.slot_snapshot.retain(|_, v| v.0 != root);
+        for (s, l) in now {
+            if !l.is_empty() {
+                self.dom.slot_snapshot.insert(s, (root, l));
+            }
+        }
+        for s in changed {
+            if !self.dom.signal_slots.contains(&s) {
+                self.dom.signal_slots.push(s);
+            }
+        }
+        if !self.dom.signal_slots.is_empty() && !self.dom.slot_check_queued {
+            self.dom.slot_check_queued = true;
+            let f = self.new_native_data("", 0, check_slotchange, Value::Undefined, false);
+            self.microtasks.push_back(Job::Call(Value::Obj(f), Value::Undefined, Vec::new()));
+        }
     }
 
     /// Was `name` defined with `disabledFeatures` containing "shadow"?
@@ -452,28 +517,16 @@ impl Interp {
     }
 }
 
-fn check_slotchange(it: &mut Interp, _c: &Call) -> Res {
+fn check_slotchange(it: &mut Interp, c: &Call) -> Res {
+    // mutation observers are notified first
+    if it.dom.observers.iter().any(|o| o.scheduled) && !it.native_data(c).truthy() {
+        let f = it.new_native_data("", 0, check_slotchange, Value::Bool(true), false);
+        it.microtasks.push_back(Job::Call(Value::Obj(f), Value::Undefined, Vec::new()));
+        return Ok(Value::Undefined);
+    }
     it.dom.slot_check_queued = false;
-    let now: BTreeMap<NodeId, Vec<NodeId>> = match it.doc() {
-        Some(d) => crate::shadow::all_assignments(d),
-        None => return Ok(Value::Undefined),
-    };
-    let old = core::mem::take(&mut it.dom.slot_snapshot);
-    let mut changed: Vec<NodeId> = Vec::new();
-    for (s, l) in &now {
-        let before = old.get(s).map(|v| v.as_slice()).unwrap_or(&[]);
-        if before != l.as_slice() {
-            changed.push(*s);
-        }
-    }
-    for (s, l) in &old {
-        if !now.contains_key(s) && !l.is_empty() {
-            changed.push(*s);
-        }
-    }
-    it.dom.slot_snapshot = now.into_iter().filter(|(_, l)| !l.is_empty()).collect();
-    changed.sort_unstable();
-    for s in changed {
+    let slots = core::mem::take(&mut it.dom.signal_slots);
+    for s in slots {
         let ev = it.make_event("slotchange", "Event", true, false, &[]);
         it.define_data(&ev, Key::str("isTrusted"), Value::Bool(true), ALL);
         let t = it.wrap(s);

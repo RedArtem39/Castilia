@@ -636,7 +636,7 @@ impl Interp {
     }
 
     pub fn note_children(&mut self, parent: NodeId, added: Vec<NodeId>, removed: Vec<NodeId>) {
-        self.slots_maybe_changed();
+        self.slots_changed_at(parent);
         let obs = self.observers_for(parent, 0, None);
         if obs.is_empty() {
             return;
@@ -652,8 +652,12 @@ impl Interp {
     }
 
     pub fn note_attr(&mut self, id: NodeId, name: &str, old: Option<String>) {
-        if name == "slot" || name == "name" {
-            self.slots_maybe_changed();
+        if name == "slot" {
+            if let Some(p) = self.doc().and_then(|d| d.nodes[id].parent) {
+                self.slots_changed_at(p);
+            }
+        } else if name == "name" {
+            self.slots_changed_at(id);
         }
         let obs = self.observers_for(id, 1, Some(name));
         if obs.is_empty() {
