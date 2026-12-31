@@ -218,6 +218,7 @@ impl<'a> Ctx<'a> {
             || !matches!(s.background_image, BgImage::None)
             || s.border_width[0] > 0.0 || s.border_width[2] > 0.0
             || pad(0) || pad(2)
+            || !s.shadows.is_empty()
     }
 
     fn valign_of(&self, s: &Style, parent_size: f32) -> (f32, u8) {
@@ -677,6 +678,26 @@ impl<'a> Ctx<'a> {
         let _ = (&mut run.first_line,);
         run.max_lines = block.line_clamp.filter(|_| block.overflow_x.clips() || block.overflow_y.clips()).map(|n| n.max(1) as usize);
         self.begin_line(&mut run, fl);
+        // inline boxes split by block-level content continue here: reopen them without their
+        // start edge
+        let mut open: Vec<Bx> = Vec::new();
+        let mut unmatched: Vec<Bx> = Vec::new();
+        for atom in &atoms {
+            match atom {
+                Atom::Open(bx) => open.push(*bx),
+                Atom::Close(bx) => {
+                    if let Some(p) = open.iter().rposition(|o| o == bx) {
+                        open.remove(p);
+                    } else {
+                        unmatched.push(*bx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for bx in unmatched.into_iter().rev() {
+            run.frags.push(Frag { kind: FragKind::Open { bx, first: false, ml: 0.0, decor: 0.0 }, w: 0.0, break_after: false, wrap: true, shift: 0.0, mode: 0, split_ok: false });
+        }
         for atom in atoms {
             if run.stopped {
                 break;
@@ -904,12 +925,16 @@ impl<'a> Ctx<'a> {
     }
 
     fn finish_line(&mut self, run: &mut Run<'a>, forced: bool, last: bool, fl: &mut Floats) {
-        // drop trailing spaces
-        while let Some(f) = run.frags.last() {
-            if matches!(f.kind, FragKind::Space { .. }) {
-                run.frags.pop();
-            } else {
-                break;
+        // drop trailing spaces, also those just inside inline boxes that end the line
+        let mut k = run.frags.len();
+        while k > 0 {
+            match run.frags[k - 1].kind {
+                FragKind::Space { .. } => {
+                    run.frags.remove(k - 1);
+                    k -= 1;
+                }
+                FragKind::Close { .. } => k -= 1,
+                _ => break,
             }
         }
         let has_box = run.frags.iter().any(|f| matches!(f.kind, FragKind::Text { .. } | FragKind::Atomic { .. }));
@@ -1187,7 +1212,8 @@ impl<'a> Ctx<'a> {
                 let (shift, _) = self.valign_of(s, block.font_size);
                 let top = baseline - shift - asc - p.t - b.t;
                 let rect = Rect { x: sp.x0, y: top, width: (x1 - sp.x0).max(0.0), height: ch + p.t + p.b + b.t + b.b };
-                self.paint_decorations_sides(&mut run.paint, s, rect, [sp.first, is_last]);
+                let sides = if s.decoration_clone { [true, true] } else { [sp.first, is_last] };
+                self.paint_decorations_sides(&mut run.paint, s, rect, sides);
             }
         }
         for t in text_runs {
@@ -1287,6 +1313,24 @@ impl<'a> Ctx<'a> {
     pub fn paint_decorations_sides(&mut self, paint: &mut Paint, s: &Style, rect: Rect, sides: [bool; 2]) {
         let mut tmp = Paint::default();
         self.paint_decorations(&mut tmp, s, rect, false, [false; 4]);
+        if !sides[0] || !sides[1] {
+            // box-decoration-break: slice: outer shadows continue past the cut edges, which clip them
+            let cmds = core::mem::take(&mut tmp.cmds);
+            for c in cmds {
+                match c {
+                    Command::Shadow { rect: r, radius, dx, dy, blur, spread, color, inset: false } => {
+                        let m = dx.abs().max(dy.abs()) + blur * 3.0 + spread.abs() + radius + 8.0;
+                        let (cut_l, cut_r) = (!sides[0], !sides[1]);
+                        let caster = Rect { x: r.x - if cut_l { m } else { 0.0 }, width: r.width + if cut_l { m } else { 0.0 } + if cut_r { m } else { 0.0 }, ..r };
+                        let clip = Rect { x: r.x - if cut_l { 0.0 } else { m }, y: r.y - m, width: r.width + if cut_l { 0.0 } else { m } + if cut_r { 0.0 } else { m }, height: r.height + 2.0 * m };
+                        tmp.cmds.push(Command::PushClip { rect: clip, radius: 0.0 });
+                        tmp.cmds.push(Command::Shadow { rect: caster, radius, dx, dy, blur, spread, color, inset: false });
+                        tmp.cmds.push(Command::PopClip);
+                    }
+                    c => tmp.cmds.push(c),
+                }
+            }
+        }
         for c in tmp.cmds.iter_mut() {
             if let Command::Border { widths, styles, .. } = c {
                 if !sides[0] {

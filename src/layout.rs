@@ -1618,7 +1618,7 @@ impl<'a> Ctx<'a> {
         let float_count = |fl: &Option<(&mut Floats, f32, f32)>| fl.as_ref().map(|f| f.0.list.len()).unwrap_or(0);
         let floats_before = float_count(&fl);
         let key = match self.cache {
-            Some(_) if bx.pseudo == 0 && bx.id < self.doc.nodes.len() && !is_root && self.ignore_height != Some(bx.id) && self.cell_border_skip.is_none() && self.fieldset_gap.is_none() && floats_empty(&fl) => Some(LayoutCache::args_key(a, fl.is_some())),
+            Some(_) if bx.pseudo == 0 && bx.id < self.doc.nodes.len() && !is_root && self.ignore_height.is_none() && self.cell_border_skip.is_none() && self.fieldset_gap.is_none() && floats_empty(&fl) => Some(LayoutCache::args_key(a, fl.is_some())),
             _ => None,
         };
         if let (Some(k), Some(c)) = (key, self.cache)

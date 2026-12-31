@@ -345,6 +345,8 @@ pub struct Style {
     pub aspect_ratio: Option<f32>,
     /// `aspect-ratio: auto <ratio>`: the ratio applies to the content box whatever `box-sizing`.
     pub aspect_auto: bool,
+    /// `box-decoration-break: clone`: every fragment of an inline box gets all its decorations.
+    pub decoration_clone: bool,
     pub margin: [Dim; 4],
     pub padding: [Dim; 4],
     pub border_width: [f32; 4],
@@ -492,6 +494,7 @@ impl Style {
             border_box: false,
             aspect_ratio: None,
             aspect_auto: false,
+            decoration_clone: false,
             margin: [Dim::ZERO, Dim::ZERO, Dim::ZERO, Dim::ZERO],
             padding: [Dim::ZERO, Dim::ZERO, Dim::ZERO, Dim::ZERO],
             border_width: [0.0; 4],
@@ -3022,6 +3025,7 @@ fn apply(style: &mut Style, name: &str, value: &str, parent: Option<&Style>, ini
             }
         }
         "box-sizing" => style.border_box = lv == "border-box",
+        "box-decoration-break" | "-webkit-box-decoration-break" => style.decoration_clone = lv == "clone",
         "aspect-ratio" => {
             style.aspect_auto = lv != "auto" && lv.split_whitespace().any(|t| t == "auto");
             style.aspect_ratio = if lv == "auto" {

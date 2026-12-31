@@ -147,8 +147,9 @@ impl<'a> Ctx<'a> {
             let (min_dim, max_dim, size_dim) = if row { (&st.min_width, &st.max_width, &st.width) } else { (&st.min_height, &st.max_height, &st.height) };
             let pct_base = if row { cw } else { ch_known.unwrap_or(f32::NAN) };
             let resolve = |d: &Dim| -> Option<f32> {
-                if d.has_percent() && pct_base.is_nan() {
-                    return None;
+                if pct_base.is_nan() {
+                    // no definite base: only lengths without a percentage resolve
+                    return if d.has_percent() { None } else { d.resolve(0.0) };
                 }
                 d.resolve(pct_base)
             };
