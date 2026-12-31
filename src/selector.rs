@@ -815,6 +815,19 @@ fn sel_parent(doc: &Document, node: NodeId, ctx: Ctx) -> Option<NodeId> {
     Some(p)
 }
 
+/// Whether `node` sits inside `host`'s shadow tree (or a tree nested in it), not in its light tree.
+fn in_shadow_tree_of(doc: &Document, host: NodeId, node: NodeId) -> bool {
+    let mut root = doc.root_of(node);
+    for _ in 0..256 {
+        match doc.shadow_host.get(&root) {
+            Some(&h) if h == host => return true,
+            Some(&h) => root = doc.root_of(h),
+            None => return false,
+        }
+    }
+    false
+}
+
 /// Whether `anc` is a flat-tree inclusive ancestor of `node` (slotted nodes climb through
 /// their assigned slots, shadow roots through their hosts).
 fn flat_tree_contains(doc: &Document, anc: NodeId, mut node: NodeId) -> bool {
@@ -862,7 +875,7 @@ fn pseudo_matches(doc: &Document, node: NodeId, pseudo: &Pseudo, ctx: Ctx) -> bo
         Pseudo::State(name) => doc.custom_states.get(&node).is_some_and(|v| v.iter().any(|s| s == name)),
         Pseudo::Hover => doc.ui.get().hover.is_some_and(|h| doc.is_inclusive_ancestor(node, h)),
         Pseudo::Active => doc.ui.get().active.is_some_and(|h| doc.is_inclusive_ancestor(node, h)),
-        Pseudo::Focus => doc.ui.get().focus.is_some_and(|f| f == node || (doc.shadow_roots.contains_key(&node) && shadow_including_contains(doc, node, f))),
+        Pseudo::Focus => doc.ui.get().focus.is_some_and(|f| f == node || (doc.shadow_roots.contains_key(&node) && in_shadow_tree_of(doc, node, f))),
         Pseudo::FocusVisible => doc.ui.get().focus == Some(node) && doc.ui.get().focus_visible,
         Pseudo::FocusWithin => doc.ui.get().focus.is_some_and(|f| shadow_including_contains(doc, node, f) || flat_tree_contains(doc, node, f)),
         Pseudo::Target => doc.ui.get().target == Some(node),
