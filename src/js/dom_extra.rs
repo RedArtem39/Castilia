@@ -1767,6 +1767,8 @@ impl Interp {
             ui.focus = Some(id);
             d.ui.set(ui);
         }
+        self.dom.dirty = true;
+        self.dom.version += 1;
         self.dom.focus_value = if matches!(self.tag_name(id).as_str(), "input" | "textarea") { Some(control_value(self, id)) } else { None };
         let t = self.wrap(id);
         let ev = self.make_event("focus", "FocusEvent", false, false, &[]);
@@ -1786,6 +1788,8 @@ impl Interp {
             ui.focus = None;
             d.ui.set(ui);
         }
+        self.dom.dirty = true;
+        self.dom.version += 1;
         let t = self.wrap(id);
         if let Some(old) = self.dom.focus_value.take() {
             if control_value(self, id) != old {
