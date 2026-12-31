@@ -206,6 +206,8 @@ pub enum Expr {
     Member { obj: Box<Expr>, prop: Box<Expr>, optional: bool },
     Dot { obj: Box<Expr>, name: JsStr, optional: bool },
     PrivateMember { obj: Box<Expr>, name: JsStr, optional: bool },
+    /// `#x` as the left operand of `in`.
+    PrivateName(JsStr),
     OptChain(Box<Expr>),
     Seq(Vec<Expr>),
     Yield(Option<Box<Expr>>, bool),

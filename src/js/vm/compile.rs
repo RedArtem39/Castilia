@@ -138,7 +138,12 @@ pub fn compile_function(it: &mut Interp, def: &Rc<FuncDef>) -> CResult<Code> {
     let name = def.name.map(|n| it.interner.get(n).clone()).unwrap_or_else(|| Rc::from(""));
     let mut code = c.finish(name, def.is_generator, def.is_async);
     code.source = Some((def.source.clone(), def.span));
-    code.needs_scope = dynamic || def.is_generator || def.is_async || code.ops.iter().any(|op| {
+    let uses_private = code.ops.iter().any(|op| match op {
+        Op::HasPrivate(_) => true,
+        Op::GetProp(k) | Op::SetProp(k) | Op::GetMethod(k) => matches!(code.keys[*k as usize], Key::P(_)),
+        _ => false,
+    });
+    code.needs_scope = uses_private || dynamic || def.is_generator || def.is_async || code.ops.iter().any(|op| {
         matches!(
             op,
             Op::Closure(_)
@@ -416,7 +421,7 @@ impl Analysis {
 
     fn expr(&mut self, e: &Expr, nested: bool) {
         match e {
-            Expr::Num(_) | Expr::BigInt(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::This | Expr::Regex(..) | Expr::NewTarget | Expr::SuperDot(_) | Expr::ImportMeta => {}
+            Expr::Num(_) | Expr::BigInt(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::This | Expr::Regex(..) | Expr::NewTarget | Expr::SuperDot(_) | Expr::ImportMeta | Expr::PrivateName(_) => {}
             Expr::Ident(n) => self.name(*n, nested),
             Expr::Template(_, xs) => {
                 for x in xs {
@@ -577,7 +582,7 @@ impl Compiler {
     }
 
     fn private_key(&mut self, s: &JsStr) -> u32 {
-        self.key(Key::S(Rc::from(alloc::format!("#{s}"))))
+        self.key(Key::P(s.clone()))
     }
 
     fn str_const(&mut self, s: &JsStr) -> u32 {
@@ -1709,6 +1714,13 @@ impl Compiler {
             }
             Expr::Unary(op, x) => self.unary(*op, x)?,
             Expr::Update { inc, prefix, target } => self.update(*inc, *prefix, target)?,
+            Expr::Binary(BinOp::In, a, b) if matches!(**a, Expr::PrivateName(_)) => {
+                let Expr::PrivateName(n) = &**a else { unreachable!() };
+                self.expr(b)?;
+                let k = self.private_key(n);
+                self.emit(Op::HasPrivate(k));
+            }
+            Expr::PrivateName(_) => return Err(Unsupported),
             Expr::Binary(op, a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;

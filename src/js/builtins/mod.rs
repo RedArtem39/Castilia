@@ -16,6 +16,7 @@ use core::cell::RefCell;
 
 pub mod array;
 pub mod binary;
+pub mod iterator;
 pub mod collections;
 pub mod date;
 pub mod json;
@@ -170,6 +171,7 @@ pub fn new_interp() -> Interp {
         dom_symbols: BTreeMap::new(),
         tier: super::vm::Tier::Bytecode,
         vm_stats: Default::default(),
+        class_recs: Vec::new(),
         vm_frames: 0,
         max_frames: 10_000,
         max_task_allocs: 8_000_000,
@@ -194,6 +196,7 @@ pub fn new_interp() -> Interp {
     collections::setup(&mut it);
     promise::setup(&mut it);
     misc::setup(&mut it);
+    iterator::setup(&mut it);
     super::dom_setup::setup_all(&mut it);
     super::events::setup(&mut it);
     super::window::setup(&mut it);

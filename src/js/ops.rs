@@ -322,6 +322,7 @@ impl Interp {
         match k {
             Key::S(s) => Value::Str(s.clone()),
             Key::Y(id) => self.symbol_by_id(*id).map_or(Value::Undefined, Value::Sym),
+            Key::P(n) => Value::string(format!("#{n}")),
         }
     }
 
@@ -396,6 +397,9 @@ impl Interp {
     }
 
     pub fn get_obj(&mut self, o: &Obj, key: &Key, receiver: &Value) -> Res {
+        if matches!(key, Key::P(_)) {
+            return self.private_access(&Value::Obj(o.clone()), key, None);
+        }
         let mut cur = o.clone();
         for _ in 0..2000 {
             let is_proxy = matches!(cur.borrow().class, Class::Proxy { .. });
@@ -440,8 +444,51 @@ impl Interp {
         self.call(&trap, Value::Obj(handler), &[Value::Obj(target), kv, receiver.clone()])
     }
 
+    /// PrivateGet / PrivateSet: own lookup only, TypeError when the object lacks the name.
+    fn private_access(&mut self, o: &Value, key: &Key, set: Option<Value>) -> Res {
+        let name: JsStr = match key {
+            Key::P(n) => Rc::from(n.split('\0').next().unwrap_or("")),
+            _ => Rc::from(""),
+        };
+        let p = match o {
+            Value::Obj(ob) => ob.borrow().props.get(key).cloned(),
+            _ => None,
+        };
+        let Some(p) = p else {
+            let what = if set.is_some() { "write" } else { "read" };
+            return Err(self.error_ctl("TypeError", &format!("Cannot {what} private member #{name} from an object whose class did not declare it")));
+        };
+        match (p.slot, set) {
+            (Slot::Data(v), None) => Ok(v),
+            (Slot::Accessor(Some(g), _), None) => self.call_obj(&g, o.clone(), &[], None),
+            (Slot::Accessor(None, _), None) => Err(self.error_ctl("TypeError", &format!("'#{name}' was defined without a getter"))),
+            (Slot::Data(_), Some(v)) => {
+                if p.flags & WRITABLE == 0 {
+                    return Err(self.error_ctl("TypeError", &format!("Private method '#{name}' is not writable")));
+                }
+                if let Value::Obj(ob) = o {
+                    ob.borrow_mut().props.insert(key.clone(), Prop { slot: Slot::Data(v), flags: p.flags });
+                }
+                Ok(Value::Undefined)
+            }
+            (Slot::Accessor(_, Some(s)), Some(v)) => self.call_obj(&s, o.clone(), &[v], None),
+            (Slot::Accessor(_, None), Some(_)) => Err(self.error_ctl("TypeError", &format!("'#{name}' was defined without a setter"))),
+        }
+    }
+
+    /// `#name in o`.
+    pub fn has_private(&mut self, o: &Value, key: &Key) -> Res<bool> {
+        match o {
+            Value::Obj(ob) => Ok(ob.borrow().props.get(key).is_some()),
+            _ => Err(self.error_ctl("TypeError", "Cannot use 'in' operator to search for a private field in a non-object")),
+        }
+    }
+
     pub fn get_v(&mut self, v: &Value, key: &Key) -> Res {
         self.check_stack()?;
+        if matches!(key, Key::P(_)) {
+            return self.private_access(v, key, None);
+        }
         match v {
             Value::Obj(o) => self.get_obj(o, key, v),
             Value::Str(s) => {
@@ -561,6 +608,10 @@ impl Interp {
     }
 
     pub fn set_v_r(&mut self, target: &Value, key: Key, v: Value) -> Res<bool> {
+        if matches!(key, Key::P(_)) {
+            self.private_access(target, &key, Some(v))?;
+            return Ok(true);
+        }
         match target {
             Value::Obj(o) => self.set_obj(o, key, v, target),
             Value::Undefined | Value::Null => {
@@ -578,6 +629,10 @@ impl Interp {
     }
 
     pub fn set_obj(&mut self, o: &Obj, key: Key, v: Value, receiver: &Value) -> Res<bool> {
+        if matches!(key, Key::P(_)) {
+            self.private_access(&Value::Obj(o.clone()), &key, Some(v))?;
+            return Ok(true);
+        }
         // typed array elements: numeric keys never create properties
         if matches!(o.borrow().class, Class::Typed(_)) && matches!(receiver, Value::Obj(r) if r.ptr_eq(o)) {
             if let Some(n) = crate::js::builtins::binary::canonical_numeric(&key) {

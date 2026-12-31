@@ -74,6 +74,8 @@ pub struct SymData {
 pub enum Key {
     S(JsStr),
     Y(u32),
+    /// Private name (`#x`): never an own key, never seen by proxies.
+    P(JsStr),
 }
 
 impl Key {
@@ -133,6 +135,7 @@ fn key_eq(a: &Key, b: &Key) -> bool {
     match (a, b) {
         (Key::S(x), Key::S(y)) => Rc::ptr_eq(x, y) || x.len() == y.len() && **x == **y,
         (Key::Y(x), Key::Y(y)) => x == y,
+        (Key::P(x), Key::P(y)) => Rc::ptr_eq(x, y) || **x == **y,
         _ => false,
     }
 }
@@ -149,6 +152,13 @@ fn key_hash(k: &Key) -> u64 {
             h
         }
         Key::Y(id) => (*id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555,
+        Key::P(s) => {
+            let mut h: u64 = 0x1234_5678_9abc_def1;
+            for &b in s.as_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        }
     }
 }
 
@@ -281,6 +291,7 @@ impl PropMap {
                     None => strs.push(k.clone()),
                 },
                 Key::Y(_) => syms.push(k.clone()),
+                Key::P(_) => {}
             }
         }
         ints.sort_by_key(|x| x.0);
@@ -485,6 +496,8 @@ pub enum Class {
     /// Typed array view.
     Typed(Box<super::builtins::binary::View>),
     DataView(Box<super::builtins::binary::View>),
+    /// Iterator helper / `Iterator.from` wrapper state.
+    IterHelper(Box<super::builtins::iterator::Helper>),
 }
 
 impl Value {

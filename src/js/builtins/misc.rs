@@ -170,6 +170,7 @@ pub fn inspect(it: &mut Interp, v: &Value, depth: usize, top: bool, seen: &mut V
                                 if s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') && !s.is_empty() && !s.starts_with(|c: char| c.is_ascii_digit()) { s.to_string() } else { format!("'{s}'") }
                             }
                             Key::Y(id) => format!("[Symbol({})]", it.symbol_by_id(*id).and_then(|s| s.0.desc.clone()).as_deref().unwrap_or("")),
+                            Key::P(_) => continue,
                         };
                         let vs = match p.slot {
                             Slot::Data(x) => inspect(it, &x, depth + 1, false, seen),

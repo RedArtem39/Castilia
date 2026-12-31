@@ -90,6 +90,8 @@ pub type Env = Rc<Scope>;
 
 pub struct FieldInit {
     pub key: Key,
+    /// Private method or accessor installed on each instance before the fields.
+    pub method: Option<Prop>,
     pub class: Rc<ClassDef>,
     pub idx: usize,
     pub env: Env,
@@ -222,6 +224,8 @@ pub struct Interp {
     /// Execution tier for closures (see [`crate::config::ExecMode`]).
     pub tier: super::vm::Tier,
     pub vm_stats: super::vm::VmStats,
+    /// Per class evaluation: declared private names and the enclosing class.
+    pub class_recs: Vec<(Vec<JsStr>, Option<usize>)>,
     /// Frames currently on VM loop stacks.
     pub vm_frames: usize,
     pub max_frames: usize,
@@ -990,6 +994,17 @@ impl Interp {
 
     pub fn init_fields(&mut self, this: &Obj, fields: &Rc<Vec<FieldInit>>) -> Res<()> {
         for f in fields.iter() {
+            if let Some(p) = &f.method {
+                if this.borrow().props.get(&f.key).is_some() {
+                    return Err(self.error_ctl("TypeError", "Cannot initialize private methods twice on the same object"));
+                }
+                this.borrow_mut().props.insert(f.key.clone(), p.clone());
+            }
+        }
+        for f in fields.iter() {
+            if f.method.is_some() {
+                continue;
+            }
             let ClassMemberKind::Field(init) = &f.class.members[f.idx].kind else { continue };
             let ctx = FuncCtx {
                 this: RefCell::new(Some(Value::Obj(this.clone()))),
@@ -1004,8 +1019,14 @@ impl Interp {
                 Some(e) => self.eval(e, &scope)?,
                 None => Value::Undefined,
             };
-            let is_private = matches!(&f.key, Key::S(s) if s.starts_with('#'));
-            self.define_data(this, f.key.clone(), v, if is_private { HIDDEN } else { ALL });
+            if matches!(f.key, Key::P(_)) {
+                if this.borrow().props.get(&f.key).is_some() {
+                    return Err(self.error_ctl("TypeError", "Cannot initialize a private field twice on the same object"));
+                }
+                this.borrow_mut().props.insert(f.key.clone(), Prop { slot: Slot::Data(v), flags: WRITABLE });
+            } else {
+                self.define_data(this, f.key.clone(), v, ALL);
+            }
         }
         Ok(())
     }
@@ -1439,7 +1460,7 @@ impl Interp {
     pub fn eval_prop_key(&mut self, k: &PropKey, env: &Env) -> Res<Key> {
         match k {
             PropKey::Name(n) => Ok(Key::S(n.clone())),
-            PropKey::Private(n) => Ok(Key::S(Rc::from(format!("#{n}")))),
+            PropKey::Private(n) => Ok(Key::P(n.clone())),
             PropKey::Computed(e) => {
                 let v = self.eval(e, env)?;
                 self.to_key(&v)
@@ -1484,7 +1505,7 @@ impl Interp {
             }
             Expr::PrivateMember { obj, name, .. } => {
                 let o = self.eval(obj, env)?;
-                self.set_v(&o, Key::S(Rc::from(format!("#{name}"))), v)
+                { let k = self.resolve_private(&Key::P(name.clone()), env); self.set_v(&o, k, v) }
             }
             Expr::SuperDot(name) => {
                 let this = self.this_value(env)?;
@@ -1593,6 +1614,13 @@ impl Interp {
                 self.assign_to_expr(target, Value::Num(new), env)?;
                 Ok(Value::Num(if *prefix { new } else { n }))
             }
+            Expr::Binary(BinOp::In, a, b) if matches!(**a, Expr::PrivateName(_)) => {
+                let Expr::PrivateName(n) = &**a else { unreachable!() };
+                let o = self.eval(b, env)?;
+                let k = self.resolve_private(&Key::P(n.clone()), env);
+                Ok(Value::Bool(self.has_private(&o, &k)?))
+            }
+            Expr::PrivateName(_) => Err(self.error_ctl("SyntaxError", "Unexpected private name")),
             Expr::Binary(op, a, b) => {
                 let l = self.eval(a, env)?;
                 let r = self.eval(b, env)?;
@@ -1641,7 +1669,7 @@ impl Interp {
                 if *optional && o.is_nullish() {
                     return Err(Ctl::OptShort);
                 }
-                self.get_v(&o, &Key::S(Rc::from(format!("#{name}"))))
+                { let k = self.resolve_private(&Key::P(name.clone()), env); self.get_v(&o, &k) }
             }
             Expr::Member { obj, prop, optional } => {
                 let o = self.eval(obj, env)?;
@@ -1805,7 +1833,7 @@ impl Interp {
                 if *optional && o.is_nullish() {
                     return Err(Ctl::OptShort);
                 }
-                let f = self.get_v(&o, &Key::S(Rc::from(format!("#{name}"))))?;
+                let f = { let k = self.resolve_private(&Key::P(name.clone()), env); self.get_v(&o, &k) }?;
                 Ok((f, o))
             }
             Expr::SuperDot(name) => {
@@ -1880,6 +1908,43 @@ impl Interp {
             self.define_data(&o, Key::str("callee"), Value::Obj(c.clone()), HIDDEN);
         }
         Value::Obj(o)
+    }
+
+    fn class_rec_of(o: &Obj) -> Option<usize> {
+        match o.borrow().props.get(&Key::P(Rc::from("\0"))) {
+            Some(Prop { slot: Slot::Data(Value::Num(n)), .. }) => Some(*n as usize),
+            _ => None,
+        }
+    }
+
+    /// The class record of the innermost class body around `env`.
+    fn class_rec_at(&self, env: &Env) -> Option<usize> {
+        let mut cur = env;
+        loop {
+            if let Some(f) = &cur.func {
+                if let Some(r) = f.home.as_ref().and_then(Self::class_rec_of) {
+                    return Some(r);
+                }
+            }
+            match &cur.parent {
+                Some(p) => cur = p,
+                None => return None,
+            }
+        }
+    }
+
+    /// Resolve `#name` to the private key of the class that declares it.
+    pub fn resolve_private(&self, key: &Key, env: &Env) -> Key {
+        let Key::P(name) = key else { return key.clone() };
+        let mut rec = self.class_rec_at(env);
+        while let Some(r) = rec {
+            let (names, outer) = &self.class_recs[r];
+            if names.iter().any(|n| **n == **name) {
+                return Key::P(Rc::from(format!("{name}\0{r}")));
+            }
+            rec = *outer;
+        }
+        key.clone()
     }
 
     pub(crate) fn func_ctx_pub<'a>(&self, env: &'a Env) -> Option<&'a FuncCtx> {
@@ -2200,6 +2265,14 @@ impl Interp {
         self.define_data(&ctor, self.names.name.clone(), Value::Str(name), CONFIGURABLE);
         self.define_data(&ctor, self.names.prototype.clone(), Value::Obj(proto.clone()), 0);
         self.define_data(&proto, self.names.constructor.clone(), Value::Obj(ctor.clone()), HIDDEN);
+        // private names declared by this class body
+        let pnames: Vec<JsStr> = c.members.iter().filter_map(|m| if let PropKey::Private(n) = &m.key { Some(n.clone()) } else { None }).collect();
+        let outer = self.class_rec_at(env);
+        let uid = self.class_recs.len();
+        self.class_recs.push((pnames, outer));
+        for o in [&proto, &ctor] {
+            o.borrow_mut().props.insert(Key::P(Rc::from("\0")), Prop { slot: Slot::Data(Value::Num(uid as f64)), flags: 0 });
+        }
         // remember the class source for toString
         self.define_data(&ctor, Key::str("__class_src"), Value::str(&c.source[c.span.0..c.span.1.min(c.source.len())]), 0);
         let mut fields: Vec<FieldInit> = Vec::new();
@@ -2209,21 +2282,48 @@ impl Interp {
             match &m.kind {
                 ClassMemberKind::Method(f) => {
                     let key = self.eval_prop_key(&m.key, &scope)?;
+                    let key = if let Key::P(n) = key { Key::P(Rc::from(format!("{n}\0{uid}"))) } else { key };
                     let fo = self.make_closure(f.clone(), &scope, Some(target.clone()), Some(key_to_name(&key)));
-                    self.define_data(&target, key, Value::Obj(fo), HIDDEN);
+                    if matches!(key, Key::P(_)) {
+                        let p = Prop { slot: Slot::Data(Value::Obj(fo)), flags: 0 };
+                        if m.is_static {
+                            ctor.borrow_mut().props.insert(key, p);
+                        } else {
+                            fields.push(FieldInit { key, method: Some(p), class: c.clone(), idx, env: scope.clone(), home: proto.clone() });
+                        }
+                    } else {
+                        self.define_data(&target, key, Value::Obj(fo), HIDDEN);
+                    }
                 }
                 ClassMemberKind::Getter(f) | ClassMemberKind::Setter(f) => {
                     let is_get = matches!(m.kind, ClassMemberKind::Getter(_));
                     let key = self.eval_prop_key(&m.key, &scope)?;
+                    let key = if let Key::P(n) = key { Key::P(Rc::from(format!("{n}\0{uid}"))) } else { key };
                     let fo = self.make_closure(f.clone(), &scope, Some(target.clone()), None);
-                    self.define_accessor_part(&target, key, Some(fo), is_get, CONFIGURABLE);
+                    if matches!(key, Key::P(_)) && !m.is_static {
+                        if let Some(fi) = fields.iter_mut().find(|fi| fi.key == key && fi.method.is_some()) {
+                            if let Some(Prop { slot: Slot::Accessor(g, s), .. }) = &mut fi.method {
+                                if is_get {
+                                    *g = Some(fo);
+                                } else {
+                                    *s = Some(fo);
+                                }
+                            }
+                        } else {
+                            let slot = if is_get { Slot::Accessor(Some(fo), None) } else { Slot::Accessor(None, Some(fo)) };
+                            fields.push(FieldInit { key, method: Some(Prop { slot, flags: 0 }), class: c.clone(), idx, env: scope.clone(), home: proto.clone() });
+                        }
+                    } else {
+                        self.define_accessor_part(&target, key, Some(fo), is_get, CONFIGURABLE);
+                    }
                 }
                 ClassMemberKind::Field(_) => {
                     let key = self.eval_prop_key(&m.key, &scope)?;
+                    let key = if let Key::P(n) = key { Key::P(Rc::from(format!("{n}\0{uid}"))) } else { key };
                     if m.is_static {
                         statics.push((idx, key));
                     } else {
-                        fields.push(FieldInit { key, class: c.clone(), idx, env: scope.clone(), home: proto.clone() });
+                        fields.push(FieldInit { key, method: None, class: c.clone(), idx, env: scope.clone(), home: proto.clone() });
                     }
                 }
                 ClassMemberKind::StaticBlock(_) => statics.push((idx, Key::str(""))),
@@ -2246,8 +2346,11 @@ impl Interp {
                         Some(e) => self.eval(e, &s)?,
                         None => Value::Undefined,
                     };
-                    let private = matches!(&key, Key::S(k) if k.starts_with('#'));
-                    self.define_data(&ctor, key, v, if private { HIDDEN } else { ALL });
+                    if matches!(key, Key::P(_)) {
+                        ctor.borrow_mut().props.insert(key, Prop { slot: Slot::Data(v), flags: WRITABLE });
+                    } else {
+                        self.define_data(&ctor, key, v, ALL);
+                    }
                 }
                 ClassMemberKind::StaticBlock(b) => {
                     self.exec_block(b, &s)?;
@@ -2471,5 +2574,6 @@ pub fn key_to_name(k: &Key) -> JsStr {
     match k {
         Key::S(s) => s.clone(),
         Key::Y(_) => Rc::from(""),
+        Key::P(n) => Rc::from(format!("#{}", n.split('\0').next().unwrap_or(""))),
     }
 }

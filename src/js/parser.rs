@@ -1481,7 +1481,7 @@ impl<'i> Parser<'i> {
             // `#x in obj`
             let name = name.clone();
             self.advance()?;
-            Expr::Str(Rc::from(format!("#{name}")))
+            Expr::PrivateName(name)
         } else {
             self.unary()?
         };

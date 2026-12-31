@@ -217,6 +217,7 @@ impl Edges<'_> {
             }
             Class::ModuleEnv(e) => self.env(e),
             Class::Typed(v) | Class::DataView(v) => self.obj(&v.buffer),
+            Class::IterHelper(h) => h.values().into_iter().for_each(|v| self.val(v)),
             _ => {}
         }
     }

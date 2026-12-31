@@ -144,6 +144,7 @@ pub fn key_name(k: &Key) -> String {
     match k {
         Key::S(s) => s.to_string(),
         Key::Y(_) => "Symbol()".to_string(),
+        Key::P(n) => format!("#{}", n.split('\0').next().unwrap_or("")),
     }
 }
 

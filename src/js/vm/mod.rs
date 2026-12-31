@@ -127,6 +127,8 @@ pub enum Op {
     Dec,
     ToKey,
     In,
+    /// `obj` → `#key in obj`
+    HasPrivate(u32),
     // literals
     NewObject,
     /// `obj v` → `obj`

@@ -143,7 +143,7 @@ fn real_main() {
         config.max_native_depth = 1000;
         config.max_stack_bytes = 64 << 20;
         let options = PageOptions {
-            url: Some("http://localhost/".into()),
+            url: Some(format!("http://localhost/{rel}")),
             host: Some(Box::new(FileHost(root.clone()))),
             config,
             code_memory: Some(Box::new(codemem::HostCodeMemory)),

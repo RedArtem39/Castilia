@@ -607,6 +607,12 @@ impl<'a> Checker<'a> {
                 self.expr(prop, cx)
             }
             Expr::Dot { obj, .. } => self.expr(obj, cx),
+            Expr::PrivateName(name) => {
+                if !self.privates.is_empty() && !self.private_known(name) {
+                    return err(&format!("Private field '#{name}' must be declared in an enclosing class"));
+                }
+                Ok(())
+            }
             Expr::PrivateMember { obj, name, .. } => {
                 // outside any class the names may come from code around a direct eval, so only check inside
                 if !self.privates.is_empty() && !self.private_known(name) {

@@ -774,12 +774,22 @@ impl Interp {
                 }
                 Op::GetProp(k) => {
                     let o = Self::pop(f);
-                    let v = self.get_v(&o, &code.keys[k as usize])?;
+                    let v = if matches!(code.keys[k as usize], Key::P(_)) {
+                        let key = self.resolve_private(&code.keys[k as usize], &f.env);
+                        self.get_v(&o, &key)?
+                    } else {
+                        self.get_v(&o, &code.keys[k as usize])?
+                    };
                     f.stack.push(v);
                 }
                 Op::GetMethod(k) => {
                     let o = f.stack.last().cloned().unwrap_or(Value::Undefined);
-                    let v = self.get_v(&o, &code.keys[k as usize])?;
+                    let v = if matches!(code.keys[k as usize], Key::P(_)) {
+                        let key = self.resolve_private(&code.keys[k as usize], &f.env);
+                        self.get_v(&o, &key)?
+                    } else {
+                        self.get_v(&o, &code.keys[k as usize])?
+                    };
                     f.stack.push(v);
                 }
                 Op::GetElem => {
@@ -797,7 +807,8 @@ impl Interp {
                 Op::SetProp(k) => {
                     let v = Self::pop(f);
                     let o = Self::pop(f);
-                    if !self.set_v_r(&o, code.keys[k as usize].clone(), v.clone())? && code.strict {
+                    let key = self.resolve_private(&code.keys[k as usize], &f.env);
+                    if !self.set_v_r(&o, key, v.clone())? && code.strict {
                         let name = crate::js::builtins::object::key_name(&code.keys[k as usize]);
                         return Err(self.error_ctl("TypeError", &format!("Cannot assign to read only property '{name}' of {}", self.describe(&o))));
                     }
@@ -901,6 +912,12 @@ impl Interp {
                         },
                     };
                     f.stack.push(v);
+                }
+                Op::HasPrivate(k) => {
+                    let o = Self::pop(f);
+                    let key = self.resolve_private(&code.keys[k as usize], &f.env);
+                    let r = self.has_private(&o, &key)?;
+                    f.stack.push(Value::Bool(r));
                 }
                 Op::In => {
                     let r = Self::pop(f);
