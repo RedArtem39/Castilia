@@ -1483,6 +1483,57 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Absolutely positioned boxes whose containing block is a positioned inline box of this
+    /// run: place them against the padding box of the inline's first and last fragments.
+    fn place_inline_cb_abs(&mut self, r: &mut crate::layout_inline::InlineOut) {
+        if r.abs.is_empty() {
+            return;
+        }
+        let pending = core::mem::take(&mut r.abs);
+        for p in pending {
+            // nearest positioned ancestor among the inline boxes around it
+            let mut cb_node = None;
+            let mut cur = self.doc.nodes.get(p.bx.id).and_then(|n| n.parent);
+            while let Some(a) = cur {
+                let st = self.st.get(a);
+                if st.display != Display::Inline || self.tag(Bx::node(a)).is_none() {
+                    break;
+                }
+                if st.position != Position::Static {
+                    cb_node = Some(a);
+                    break;
+                }
+                cur = self.doc.nodes[a].parent;
+            }
+            let Some(a) = cb_node.filter(|_| !p.fixed) else {
+                r.abs.push(p);
+                continue;
+            };
+            let frags: Vec<Rect> = r.paint.hits.iter().chain(r.layers.iter().flat_map(|l| l.1.hits.iter())).filter(|h| h.node == a).map(|h| h.rect).collect();
+            let (Some(first), Some(last)) = (frags.first().copied(), frags.last().copied()) else {
+                r.abs.push(p);
+                continue;
+            };
+            let st = self.st.get(a);
+            let bw = |i: usize| if st.border_style[i].visible() { st.border_width[i] } else { 0.0 };
+            let rtl = st.rtl;
+            let (x0, x1) = if rtl { (last.x, first.x + first.width) } else { (first.x, last.x + last.width) };
+            let (x0, x1) = (x0 + bw(3), x1 - bw(1));
+            let top = frags.iter().map(|f| f.y).fold(f32::MAX, f32::min) + bw(0);
+            let bottom = frags.iter().map(|f| f.y + f.height).fold(f32::MIN, f32::max) - bw(2);
+            let cb = Rect { x: x0, y: top, width: (x1 - x0).max(0.0), height: (bottom - top).max(0.0) };
+            let (mut child, (x, y)) = self.layout_abs(p.bx, cb, p.x, p.y);
+            if child.z.is_none() {
+                child.z_auto = true;
+            }
+            let mut holder = Out::default();
+            holder.absorb(child, x, y);
+            r.paint.append(holder.paint, 0.0, 0.0);
+            r.layers.extend(holder.layers);
+            r.abs.extend(holder.abs);
+        }
+    }
+
     /// Returns the laid out box and its border-box origin in the coordinate space of `cb`.
     pub fn layout_abs(&mut self, bx: Bx, cb: Rect, static_x: f32, static_y: f32) -> (Out, (f32, f32)) {
         let s = self.style(bx);
@@ -2286,7 +2337,8 @@ impl<'a> Ctx<'a> {
                     let escapes = at_top && fa.collapse_top;
                     let top_pad = if escapes { 0.0 } else { pending };
                     let y0 = cursor + top_pad;
-                    let r = self.layout_inline_run(items, s, cw, fa.cb_h, foy + y0, fl, fox);
+                    let mut r = self.layout_inline_run(items, s, cw, fa.cb_h, foy + y0, fl, fox);
+                    self.place_inline_cb_abs(&mut r);
                     flow.paint.append(r.paint, 0.0, y0);
                     float_paint.append(r.float_paint, 0.0, y0);
                     for (z, mut p) in r.layers {
