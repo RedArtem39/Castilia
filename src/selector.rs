@@ -108,6 +108,8 @@ pub struct Complex {
     pub slotted: Option<alloc::boxed::Box<Compound>>,
     /// `::part(a b)`: the subject is an element of a shadow tree whose host the compounds match.
     pub part: Vec<String>,
+    /// Pseudo-classes after `::part()`, matched against the part element.
+    pub part_pseudos: Vec<Pseudo>,
 }
 
 /// Where a selector is matched: a rule of a shadow tree sees its host only as the featureless
@@ -120,7 +122,7 @@ pub struct Ctx {
 
 enum Extra {
     Slotted(Compound),
-    Part(Vec<String>),
+    Part(Vec<String>, Vec<Pseudo>),
 }
 
 pub fn spec(a: u32, b: u32, c: u32) -> u32 {
@@ -266,6 +268,7 @@ fn parse_complex(p: &mut Parser) -> Option<Complex> {
     let mut pseudo_element = None;
     let mut slotted = None;
     let mut part = Vec::new();
+    let mut part_pseudos = Vec::new();
     p.skip_ws();
     loop {
         let (compound, pe, spec_add, extra) = parse_compound(p)?;
@@ -277,7 +280,10 @@ fn parse_complex(p: &mut Parser) -> Option<Complex> {
         let had_extra = extra.is_some();
         match extra {
             Some(Extra::Slotted(c)) => slotted = Some(alloc::boxed::Box::new(c)),
-            Some(Extra::Part(names)) => part = names,
+            Some(Extra::Part(names, ps)) => {
+                part = names;
+                part_pseudos = ps;
+            }
             None => {}
         }
         let had_ws = p.skip_ws();
@@ -303,7 +309,7 @@ fn parse_complex(p: &mut Parser) -> Option<Complex> {
         }
         p.skip_ws();
     }
-    Some(Complex { compounds, combs, specificity, pseudo_element, slotted, part })
+    Some(Complex { compounds, combs, specificity, pseudo_element, slotted, part, part_pseudos })
 }
 
 fn parse_compound(p: &mut Parser) -> Option<(Compound, Option<PseudoElement>, u32, Option<Extra>)> {
@@ -330,6 +336,9 @@ fn parse_compound(p: &mut Parser) -> Option<(Compound, Option<PseudoElement>, u3
         }
     }
     loop {
+        if extra.is_some() && matches!(p.peek(), Some('#' | '.' | '[' | '*' | '|')) {
+            return None;
+        }
         match p.peek() {
             Some('#') => {
                 p.bump();
@@ -419,7 +428,7 @@ fn parse_compound(p: &mut Parser) -> Option<(Compound, Option<PseudoElement>, u3
                             return None;
                         }
                         specificity += spec(0, 0, 1);
-                        extra = Some(Extra::Part(names));
+                        extra = Some(Extra::Part(names, Vec::new()));
                     }
                     p.skip_ws();
                     if !p.eat(')') {
@@ -428,8 +437,41 @@ fn parse_compound(p: &mut Parser) -> Option<(Compound, Option<PseudoElement>, u3
                     any = true;
                     continue;
                 }
-                if extra.is_some() && !double && !matches!(name.as_str(), "hover" | "focus" | "active" | "focus-visible" | "state") {
+                if let Some(Extra::Slotted(_)) = &extra
+                    && !double
+                {
+                    // only logical combinations follow ::slotted()
+                    if pe.is_some() || !matches!(name.as_str(), "is" | "where") {
+                        return None;
+                    }
+                    let _ = parse_pseudo_class(p, &name)?;
+                    continue;
+                }
+                if let Some(Extra::Slotted(_)) = &extra
+                    && double
+                    && (pe.is_some() || !matches!(name.as_str(), "before" | "after" | "marker" | "placeholder" | "file-selector-button" | "backdrop" | "details-content"))
+                {
                     return None;
+                }
+                if let Some(Extra::Part(_, ps)) = &mut extra
+                    && !double
+                {
+                    if pe.is_some() {
+                        return None;
+                    }
+                    // non-structural pseudo-classes apply to the part element
+                    if matches!(name.as_str(), "first-child" | "last-child" | "only-child" | "first-of-type" | "last-of-type" | "only-of-type" | "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" | "empty" | "root" | "scope" | "has" | "host" | "host-context" | "left" | "right" | "first" | "blank") {
+                        return None;
+                    }
+                    let (pseudo, add) = parse_pseudo_class(p, &name)?;
+                    if let Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Not(l) = &pseudo
+                        && !l.is_empty()
+                    {
+                        return None;
+                    }
+                    specificity += add;
+                    ps.push(pseudo);
+                    continue;
                 }
                 if double || matches!(name.as_str(), "before" | "after" | "first-line" | "first-letter") {
                     if (name.starts_with("-moz-") || name.starts_with("-ms-")) && name != "-moz-placeholder" {
@@ -620,7 +662,7 @@ fn parse_pseudo_class(p: &mut Parser, name: &str) -> Option<(Pseudo, u32)> {
                 let n = p.ident()?;
                 (Pseudo::State(n), class)
             }
-            "dir" | "current" | "past" | "future" => {
+            "dir" | "current" | "past" | "future" | "active-view-transition-type" => {
                 let mut depth = 1;
                 while let Some(c) = p.bump() {
                     if c == '(' {
@@ -673,7 +715,7 @@ fn parse_pseudo_class(p: &mut Parser, name: &str) -> Option<(Pseudo, u32)> {
         | "autofill" | "-webkit-autofill" | "user-invalid" | "user-valid" | "popover-open"
         | "open" | "paused" | "playing" | "local-link" | "blank" | "first" | "left" | "right"
         | "future" | "past" | "current" | "picture-in-picture" | "buffering" | "muted" | "stalled"
-        | "seeking" | "volume-locked" | "-webkit-full-screen" => Pseudo::Never,
+        | "seeking" | "volume-locked" | "-webkit-full-screen" | "active-view-transition" | "xr-overlay" => Pseudo::Never,
         _ => return None,
     };
     Some((pseudo, class))
@@ -726,6 +768,11 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
     }
     let diff = index - b;
     diff % a == 0 && diff / a >= 0
+}
+
+/// Match one pseudo-class outside any shadow tree context.
+pub fn pseudo_matches_pub(doc: &Document, node: NodeId, pseudo: &Pseudo) -> bool {
+    pseudo_matches(doc, node, pseudo, Ctx::default())
 }
 
 /// The shadow host whose shadow root is `root`, if `root` is one.

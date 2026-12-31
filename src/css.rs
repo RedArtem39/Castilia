@@ -1943,6 +1943,7 @@ fn compute_element(
         own_depth = scope_depth(m, own);
         // (scope, role): 0 own tree, 1 as the featureless host, 2 slotted into a slot, 3 ::part of a host
         let mut roles: Vec<(usize, u8, NodeId)> = Vec::new();
+        let mut part_names: Vec<Vec<String>> = Vec::new();
         if let Some(own) = own {
             roles.push((own, 0, id));
         }
@@ -1963,14 +1964,42 @@ fn compute_element(
             }
         }
         if let Some(parts) = m.nodes[id].attribute("part") {
-            let _ = parts;
+            // the part names seen from the host's tree, then forwarded up through `exportparts`
+            let mut names: Vec<String> = parts.split_ascii_whitespace().map(String::from).collect();
+            // `:host::part(x)` in the part's own tree
             let r = m.root_of(id);
-            if let Some(&h) = m.shadow_host.get(&r)
-                && let Some(k) = scope_key(m, h)
-            {
-                roles.push((k, 3, h));
+            if let Some(&h) = m.shadow_host.get(&r) {
+                roles.push((r, 3, h));
+                part_names.push(names.clone());
+            }
+            let mut host = m.shadow_host.get(&m.root_of(id)).copied();
+            let mut guard = 0;
+            while let Some(h) = host {
+                guard += 1;
+                if names.is_empty() || guard > 32 {
+                    break;
+                }
+                if let Some(k) = scope_key(m, h) {
+                    roles.push((k, 3, h));
+                    part_names.push(names.clone());
+                }
+                let Some(ex) = m.nodes[h].attribute("exportparts") else { break };
+                let mut next = Vec::new();
+                for item in ex.split(',') {
+                    let item = item.trim();
+                    let (inner, outer) = match item.split_once(':') {
+                        Some((a, b)) => (a.trim(), b.trim()),
+                        None => (item, item),
+                    };
+                    if !inner.is_empty() && !outer.is_empty() && names.iter().any(|n| n == inner) {
+                        next.push(String::from(outer));
+                    }
+                }
+                names = next;
+                host = m.shadow_host.get(&m.root_of(h)).copied();
             }
         }
+        let mut part_iter = part_names.into_iter();
         // user agent rules match in every tree
         for r in active.candidates_in(&active.ua, m, id) {
             let rule = active.rules[r as usize];
@@ -1979,6 +2008,7 @@ fn compute_element(
             }
         }
         for (scope, role, anchor) in roles {
+            let names = if role == 3 { part_iter.next().unwrap_or_default() } else { Vec::new() };
             let Some(index) = active.index_for(scope) else { continue };
             let ctx = if scope == DOC_SCOPE { selector::Ctx::default() } else { selector::Ctx { host: m.shadow_host.get(&scope).copied(), root: Some(scope) } };
             let depth = scope_depth(m, Some(scope));
@@ -1995,7 +2025,8 @@ fn compute_element(
                     2 => sel.slotted.as_ref().is_some_and(|c| selector::matches_compound(m, id, c)) && selector::matches_chain_in(m, anchor, sel, ctx),
                     _ => {
                         !sel.part.is_empty()
-                            && m.nodes[id].attribute("part").is_some_and(|p| sel.part.iter().all(|n| p.split_ascii_whitespace().any(|t| t == n)))
+                            && sel.part.iter().all(|n| names.iter().any(|t| t == n))
+                            && sel.part_pseudos.iter().all(|ps| selector::pseudo_matches_pub(m, id, ps))
                             && selector::matches_chain_in(m, anchor, sel, ctx)
                     }
                 };

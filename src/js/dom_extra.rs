@@ -658,6 +658,19 @@ fn setup_class_list(it: &mut Interp, el: &Obj) {
         let id = it.this_node(c)?;
         Ok(token_list(it, id, "rel"))
     });
+    it.def_accessor(
+        el,
+        "part",
+        |it, c| {
+            let id = it.this_node(c)?;
+            Ok(token_list(it, id, "part"))
+        },
+        |it, c| {
+            let id = it.this_node(c)?;
+            let s = it.arg_str(c, 0)?;
+            it.dom_set_attr(id, "part", &s).map(|_| Value::Undefined)
+        },
+    );
 }
 
 fn tl_iter(it: &mut Interp, c: &Call, kind: u8) -> Res {
