@@ -1598,9 +1598,20 @@ fn setup_document(it: &mut Interp, p: &Obj, fragment: &Obj) {
         }
         Ok(it.dom.child_windows.get(&doc).map_or(Value::Null, |w| Value::Obj(w.clone())))
     });
-    it.def_getter(p, "activeElement", |it, _| {
+    it.def_getter(p, "activeElement", |it, c| {
+        let doc = this_doc(it, c)?;
         let f = it.dom.focused.filter(|&f| it.dom().is_ok_and(|d| d.is_connected(f)));
-        let id = f.unwrap_or(it.dom()?.body);
+        let d = it.dom()?;
+        let main = d.root;
+        // retargeted to this document's tree
+        let id = match f {
+            Some(f) if super::shadow_dom::is_shadow_including_inclusive_ancestor(d, doc, f) => super::shadow_dom::retarget(d, f, doc),
+            _ if doc == main => d.body,
+            _ => {
+                let (_, _, b) = doc_parts(it, doc)?;
+                return Ok(opt_wrap(it, b));
+            }
+        };
         Ok(it.wrap(id))
     });
     it.def_getter(p, "hidden", |_, _| Ok(Value::Bool(false)));

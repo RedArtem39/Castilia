@@ -770,6 +770,26 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
     diff % a == 0 && diff / a >= 0
 }
 
+/// Is `node` a shadow-including inclusive ancestor of `other`?
+fn shadow_including_contains(doc: &Document, node: NodeId, other: NodeId) -> bool {
+    let mut cur = Some(other);
+    let mut guard = 0;
+    while let Some(c) = cur {
+        if c == node {
+            return true;
+        }
+        guard += 1;
+        if guard > 100_000 {
+            return false;
+        }
+        cur = match doc.nodes[c].parent {
+            Some(p) => Some(p),
+            None => host_of_root(doc, c),
+        };
+    }
+    false
+}
+
 /// Match one pseudo-class outside any shadow tree context.
 pub fn pseudo_matches_pub(doc: &Document, node: NodeId, pseudo: &Pseudo) -> bool {
     pseudo_matches(doc, node, pseudo, Ctx::default())
@@ -817,9 +837,9 @@ fn pseudo_matches(doc: &Document, node: NodeId, pseudo: &Pseudo, ctx: Ctx) -> bo
         Pseudo::State(name) => doc.custom_states.get(&node).is_some_and(|v| v.iter().any(|s| s == name)),
         Pseudo::Hover => doc.ui.get().hover.is_some_and(|h| doc.is_inclusive_ancestor(node, h)),
         Pseudo::Active => doc.ui.get().active.is_some_and(|h| doc.is_inclusive_ancestor(node, h)),
-        Pseudo::Focus => doc.ui.get().focus == Some(node),
+        Pseudo::Focus => doc.ui.get().focus.is_some_and(|f| f == node || (doc.shadow_roots.contains_key(&node) && shadow_including_contains(doc, node, f))),
         Pseudo::FocusVisible => doc.ui.get().focus == Some(node) && doc.ui.get().focus_visible,
-        Pseudo::FocusWithin => doc.ui.get().focus.is_some_and(|f| doc.is_inclusive_ancestor(node, f)),
+        Pseudo::FocusWithin => doc.ui.get().focus.is_some_and(|f| shadow_including_contains(doc, node, f)),
         Pseudo::Target => doc.ui.get().target == Some(node),
         Pseudo::PlaceholderShown => {
             matches!(n.tag(), Some("input" | "textarea"))

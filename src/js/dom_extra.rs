@@ -1737,6 +1737,24 @@ fn focusable(it: &mut Interp, id: NodeId) -> bool {
 
 impl Interp {
     pub fn focus_node(&mut self, id: NodeId) -> Res<()> {
+        // a shadow host with delegatesFocus hands focus to the first focusable element of its tree
+        let mut id = id;
+        let mut guard = 0;
+        while let Some(&sr) = self.dom()?.shadow_roots.get(&id) {
+            guard += 1;
+            if guard > 32 || !self.dom()?.shadow_info.get(&sr).is_some_and(|i| i.delegates_focus) {
+                break;
+            }
+            if let Some(f) = self.dom.focused
+                && super::shadow_dom::is_shadow_including_inclusive_ancestor(self.dom()?, id, f)
+                && f != id
+            {
+                return Ok(());
+            }
+            let cands = self.shadow_including_descendants(sr);
+            let Some(next) = cands.into_iter().skip(1).find(|&n| self.is_element(n) && (focusable(self, n) || self.dom().is_ok_and(|d| d.shadow_roots.get(&n).is_some_and(|r| d.shadow_info.get(r).is_some_and(|i| i.delegates_focus))))) else { return Ok(()) };
+            id = next;
+        }
         if self.dom.focused == Some(id) || !focusable(self, id) {
             return Ok(());
         }
@@ -1744,6 +1762,11 @@ impl Interp {
             self.blur_node(old)?;
         }
         self.dom.focused = Some(id);
+        if let Ok(d) = self.dom() {
+            let mut ui = d.ui.get();
+            ui.focus = Some(id);
+            d.ui.set(ui);
+        }
         self.dom.focus_value = if matches!(self.tag_name(id).as_str(), "input" | "textarea") { Some(control_value(self, id)) } else { None };
         let t = self.wrap(id);
         let ev = self.make_event("focus", "FocusEvent", false, false, &[]);
@@ -1758,6 +1781,11 @@ impl Interp {
             return Ok(());
         }
         self.dom.focused = None;
+        if let Ok(d) = self.dom() {
+            let mut ui = d.ui.get();
+            ui.focus = None;
+            d.ui.set(ui);
+        }
         let t = self.wrap(id);
         if let Some(old) = self.dom.focus_value.take() {
             if control_value(self, id) != old {
