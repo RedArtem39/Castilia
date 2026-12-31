@@ -1234,6 +1234,10 @@ pub(crate) fn layout_with_cache(doc: &Document, styles: &Styles, viewport: Viewp
     ctx.layout_document()
 }
 
+fn is_table_like(d: Display) -> bool {
+    matches!(d, Display::Table | Display::InlineTable | Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableColumn | Display::TableCaption)
+}
+
 pub(crate) fn text_of(doc: &Document, id: NodeId) -> Option<&str> {
     match &doc.nodes[id].kind {
         NodeKind::Text(t) => Some(t),
@@ -1580,6 +1584,31 @@ impl<'a> Ctx<'a> {
         out
     }
 
+    /// Border-box width of a non-replaced box with `aspect-ratio`, `width: auto` and a definite
+    /// height: the height through the ratio, at least the min-content width.
+    fn ratio_width(&mut self, bx: Bx, s: &Style, a: &Args, hpb: f32, vpb: f32) -> Option<f32> {
+        let r = s.aspect_ratio.filter(|r| *r > 0.0)?;
+        if !s.width.is_auto() || s.display == Display::Inline || is_table_like(s.display) {
+            return None;
+        }
+        let h = match a.forced_h {
+            Some(fh) => fh,
+            None => {
+                let h = match &s.height {
+                    Dim::Len(_, pct) if *pct != 0.0 && a.cb_h.is_none() => None,
+                    Dim::Auto => None,
+                    d => d.resolve(a.cb_h.unwrap_or(0.0)),
+                }?;
+                if s.border_box { h } else { h + vpb }
+            }
+        };
+        let mut w = if s.border_box && !s.aspect_auto { h * r } else { (h - vpb).max(0.0) * r + hpb };
+        if s.min_width.is_auto() && !s.overflow_x.clips() {
+            w = w.max(self.intrinsic(bx).0.max(hpb));
+        }
+        Some(w)
+    }
+
     fn block_width(&mut self, bx: Bx, s: &Style, a: &Args, margin: &Box4, hpb: f32, is_table: bool) -> f32 {
         match &s.width {
             Dim::Len(..) | Dim::Func(..) => match s.width.resolve(a.avail_w) {
@@ -1652,6 +1681,8 @@ impl<'a> Ctx<'a> {
             fw.max(0.0)
         } else if let Some((rw, _)) = rsize {
             rw + hpb
+        } else if let Some(w) = self.ratio_width(bx, s, a, hpb, vpb) {
+            w
         } else {
             self.block_width(bx, s, a, &margin, hpb, is_table)
         };
@@ -1700,6 +1731,7 @@ impl<'a> Ctx<'a> {
             Dim::Len(_, pct) if *pct != 0.0 && a.cb_h.is_none() => None,
             d => d.resolve(a.cb_h.unwrap_or(0.0)),
         };
+        let mut ratio_h = false;
         let content_h_known: Option<f32> = if let Some(fh) = a.forced_h {
             Some((fh - vpb).max(0.0))
         } else if let Some(h) = height_resolved {
@@ -1711,7 +1743,8 @@ impl<'a> Ctx<'a> {
             && r > 0.0
             && s.display != Display::Inline
         {
-            Some(content_w / r)
+            ratio_h = true;
+            Some(if s.border_box && !s.aspect_auto { (border_w / r - vpb).max(0.0) } else { content_w / r })
         } else {
             None
         };
@@ -1757,6 +1790,8 @@ impl<'a> Ctx<'a> {
                         Some((f, x, y)) if !is_bfc => (f, x + origin_x, y + origin_y),
                         _ => (&mut own_floats, 0.0, 0.0),
                     };
+                    // a ratio-sized box measures its content without the last child's bottom margin
+                    let collapse_bottom = collapse_bottom || (ratio_h && padding.b == 0.0 && border.b == 0.0);
                     let fa = FlowArgs { cw: content_w, collapse_top, collapse_bottom, cb_h: content_h_known };
                     let r = self.layout_flow(bx, s, &fa, floats, fox, foy);
                     content_h = r.h;
@@ -1777,7 +1812,8 @@ impl<'a> Ctx<'a> {
                 }
             }
             if let Some(h) = content_h_known {
-                content_h = h;
+                // a height from the aspect ratio still grows to fit the content (automatic minimum)
+                content_h = if ratio_h && s.min_height.is_auto() && !s.overflow_y.clips() { h.max(content_h) } else { h };
             }
         }
         let mut border_h = content_h + vpb;

@@ -343,6 +343,8 @@ pub struct Style {
     pub max_height: Dim,
     pub border_box: bool,
     pub aspect_ratio: Option<f32>,
+    /// `aspect-ratio: auto <ratio>`: the ratio applies to the content box whatever `box-sizing`.
+    pub aspect_auto: bool,
     pub margin: [Dim; 4],
     pub padding: [Dim; 4],
     pub border_width: [f32; 4],
@@ -396,6 +398,9 @@ pub struct Style {
 
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
+    /// `flex-wrap: balance`: lines of similar length; `flex-line-count` (0 = as many as needed).
+    pub flex_balance: bool,
+    pub flex_line_count: u32,
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub flex_basis: Dim,
@@ -486,6 +491,7 @@ impl Style {
             max_height: Dim::Auto,
             border_box: false,
             aspect_ratio: None,
+            aspect_auto: false,
             margin: [Dim::ZERO, Dim::ZERO, Dim::ZERO, Dim::ZERO],
             padding: [Dim::ZERO, Dim::ZERO, Dim::ZERO, Dim::ZERO],
             border_width: [0.0; 4],
@@ -530,6 +536,8 @@ impl Style {
             list_style_inside: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Nowrap,
+            flex_balance: false,
+            flex_line_count: 0,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Dim::Auto,
@@ -3015,9 +3023,12 @@ fn apply(style: &mut Style, name: &str, value: &str, parent: Option<&Style>, ini
         }
         "box-sizing" => style.border_box = lv == "border-box",
         "aspect-ratio" => {
+            style.aspect_auto = lv != "auto" && lv.split_whitespace().any(|t| t == "auto");
             style.aspect_ratio = if lv == "auto" {
                 None
             } else {
+                let lv = lv.replace("auto", " ");
+                let lv = lv.trim();
                 let nums: Vec<&str> = lv.split('/').collect();
                 let num = |s: &str| s.split_whitespace().find_map(|t| t.parse::<f32>().ok());
                 match (nums.first().and_then(|s| num(s)), nums.get(1).and_then(|s| num(s))) {
@@ -3698,7 +3709,16 @@ fn apply(style: &mut Style, name: &str, value: &str, parent: Option<&Style>, ini
                 "nowrap" => FlexWrap::Nowrap,
                 "wrap" => FlexWrap::Wrap,
                 "wrap-reverse" => FlexWrap::WrapReverse,
+                "balance" => FlexWrap::Wrap,
                 _ => return,
+            };
+            style.flex_balance = lv == "balance";
+        }
+        "flex-line-count" => {
+            if lv == "auto" {
+                style.flex_line_count = 0;
+            } else if let Ok(n) = lv.parse::<u32>() {
+                style.flex_line_count = n;
             }
         }
         "flex-flow" => {
