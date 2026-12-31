@@ -797,7 +797,10 @@ impl Interp {
                 Op::SetProp(k) => {
                     let v = Self::pop(f);
                     let o = Self::pop(f);
-                    self.set_v(&o, code.keys[k as usize].clone(), v.clone())?;
+                    if !self.set_v_r(&o, code.keys[k as usize].clone(), v.clone())? && code.strict {
+                        let name = crate::js::builtins::object::key_name(&code.keys[k as usize]);
+                        return Err(self.error_ctl("TypeError", &format!("Cannot assign to read only property '{name}' of {}", self.describe(&o))));
+                    }
                     f.stack.push(v);
                 }
                 Op::SetElem => {
@@ -808,7 +811,10 @@ impl Interp {
                         let ks = self.to_str(&k).unwrap_or_else(|_| Rc::from("?"));
                         return Err(self.error_ctl("TypeError", &format!("Cannot set properties of {} (setting '{}')", self.describe(&o), ks)));
                     }
-                    self.set_member(&o, &k, v.clone())?;
+                    if !self.set_member_r(&o, &k, v.clone())? && code.strict {
+                        let name = self.to_string_lossy(&k);
+                        return Err(self.error_ctl("TypeError", &format!("Cannot assign to read only property '{name}' of {}", self.describe(&o))));
+                    }
                     f.stack.push(v);
                 }
                 Op::GetSuper(k) => {
@@ -849,6 +855,9 @@ impl Interp {
                 Op::DelProp(k) => {
                     let o = Self::pop(f);
                     let r = self.delete_v(&o, &code.keys[k as usize])?;
+                    if code.strict && matches!(r, Value::Bool(false)) {
+                        return Err(self.error_ctl("TypeError", "Cannot delete property"));
+                    }
                     f.stack.push(r);
                 }
                 Op::DelElem => {
@@ -856,6 +865,9 @@ impl Interp {
                     let o = Self::pop(f);
                     let key = self.to_key(&kv)?;
                     let r = self.delete_v(&o, &key)?;
+                    if code.strict && matches!(r, Value::Bool(false)) {
+                        return Err(self.error_ctl("TypeError", "Cannot delete property"));
+                    }
                     f.stack.push(r);
                 }
                 Op::Bin(op) => {

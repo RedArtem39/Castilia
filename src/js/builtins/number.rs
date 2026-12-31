@@ -466,6 +466,7 @@ fn setup_math(it: &mut Interp) {
     f1!("log2", |x| if x < 0.0 { f64::NAN } else { m::log2(x) });
     f1!("sign", |x| if x.is_nan() || x == 0.0 { x } else if x > 0.0 { 1.0 } else { -1.0 });
     f1!("fround", |x| x as f32 as f64);
+    f1!("f16round", |x| super::binary::f16_to_f64(super::binary::f64_to_f16(x)));
     f1!("round", |x| {
         if !x.is_finite() || x == 0.0 {
             x

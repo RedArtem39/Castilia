@@ -61,6 +61,26 @@ pub fn define_from_descriptor(it: &mut Interp, o: &Obj, key: Key, desc: &Value) 
     let writable = get(it, "writable")?.map(|v| v.truthy());
     let getter = get(it, "get")?;
     let setter = get(it, "set")?;
+    for f in [&getter, &setter].into_iter().flatten() {
+        if !f.is_undefined() && !matches!(f, Value::Obj(fo) if fo.is_callable()) {
+            return it.type_error("Getter or setter must be a function");
+        }
+    }
+    if (getter.is_some() || setter.is_some()) && (value.is_some() || writable.is_some()) {
+        return it.type_error("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
+    }
+    if let Some(view) = crate::js::builtins::binary::view_of(o) {
+        if let Some(n) = crate::js::builtins::binary::canonical_numeric(&key) {
+            let ok = crate::js::builtins::binary::valid_index(&view, n).is_some() && configurable != Some(false) && enumerable != Some(false) && getter.is_none() && setter.is_none() && writable != Some(false);
+            if !ok {
+                return it.type_error(&format!("Cannot redefine property: {}", key_name(&key)));
+            }
+            if let Some(v) = &value {
+                crate::js::builtins::binary::ta_set_elem(it, o, n, v)?;
+            }
+            return Ok(());
+        }
+    }
     if let Some(e) = &existing {
         if e.flags & CONFIGURABLE == 0 {
             // non-configurable: only allow harmless redefinitions (same value / writable true->false)
@@ -139,7 +159,17 @@ fn setup_object(it: &mut Interp) {
     it.def_method(&ctor, "entries", 1, object_entries);
     it.def_method(&ctor, "assign", 2, object_assign);
     it.def_method(&ctor, "freeze", 1, object_freeze);
-    it.def_method(&ctor, "isFrozen", 1, object_is_frozen);
+    it.def_method(&ctor, "isFrozen", 1, |it, c| {
+        let sealed = object_is_frozen(it, c)?.truthy();
+        Ok(Value::Bool(sealed && match c.arg(0) {
+            Value::Obj(o) => {
+                let ob = o.borrow();
+                let arr_ok = true;
+                arr_ok && ob.props.keys().iter().all(|k| ob.props.get(k).is_none_or(|p| !matches!(p.slot, Slot::Data(_)) || p.flags & WRITABLE == 0))
+            }
+            _ => true,
+        }))
+    });
     it.def_method(&ctor, "seal", 1, object_seal);
     it.def_method(&ctor, "isSealed", 1, object_is_frozen);
     it.def_method(&ctor, "preventExtensions", 1, object_prevent_ext);
@@ -236,8 +266,20 @@ fn object_assign(it: &mut Interp, c: &Call) -> Res {
     Ok(Value::Obj(target))
 }
 
+/// Typed arrays with elements cannot be frozen or sealed; length-tracking ones not even made non-extensible.
+fn typed_integrity(it: &mut Interp, o: &Obj, what: u8) -> Res<()> {
+    if let Some(v) = crate::js::builtins::binary::view_of(o) {
+        let tracking = v.len.is_none() || v.bytes.borrow().max.is_some();
+        if tracking || (what > 0 && v.len0() > 0) {
+            return it.type_error("Cannot freeze, seal or prevent extensions of this typed array");
+        }
+    }
+    Ok(())
+}
+
 fn object_freeze(it: &mut Interp, c: &Call) -> Res {
     if let Value::Obj(o) = c.arg(0) {
+        typed_integrity(it, &o, 2)?;
         let mut ob = o.borrow_mut();
         ob.extensible = false;
         let keys = ob.props.keys();
@@ -251,8 +293,9 @@ fn object_freeze(it: &mut Interp, c: &Call) -> Res {
     Ok(c.arg(0))
 }
 
-fn object_seal(_: &mut Interp, c: &Call) -> Res {
+fn object_seal(it: &mut Interp, c: &Call) -> Res {
     if let Value::Obj(o) = c.arg(0) {
+        typed_integrity(it, &o, 1)?;
         let mut ob = o.borrow_mut();
         ob.extensible = false;
         for k in ob.props.keys() {
@@ -268,14 +311,19 @@ fn object_is_frozen(_: &mut Interp, c: &Call) -> Res {
     Ok(Value::Bool(match c.arg(0) {
         Value::Obj(o) => {
             let ob = o.borrow();
-            !ob.extensible && ob.props.keys().iter().all(|k| ob.props.get(k).is_none_or(|p| p.flags & CONFIGURABLE == 0))
+            let typed_ok = match &ob.class {
+                Class::Typed(v) => v.len0() == 0,
+                _ => true,
+            };
+            typed_ok && !ob.extensible && ob.props.keys().iter().all(|k| ob.props.get(k).is_none_or(|p| p.flags & CONFIGURABLE == 0))
         }
         _ => true,
     }))
 }
 
-fn object_prevent_ext(_: &mut Interp, c: &Call) -> Res {
+fn object_prevent_ext(it: &mut Interp, c: &Call) -> Res {
     if let Value::Obj(o) = c.arg(0) {
+        typed_integrity(it, &o, 0)?;
         o.borrow_mut().extensible = false;
     }
     Ok(c.arg(0))
@@ -897,6 +945,15 @@ fn setup_reflect(it: &mut Interp) {
         it.call(&c.arg(0), c.arg(1), &args)
     });
     it.def_method(&r, "construct", 2, |it, c| {
+        if !crate::js::builtins::binary::is_constructor(&c.arg(0)) {
+            return it.type_error("Reflect.construct: target is not a constructor");
+        }
+        if c.args.len() > 2 && !crate::js::builtins::binary::is_constructor(&c.arg(2)) {
+            return it.type_error("Reflect.construct: newTarget is not a constructor");
+        }
+        if !matches!(c.arg(1), Value::Obj(_)) {
+            return it.type_error("CreateListFromArrayLike called on non-object");
+        }
         let args = it.array_like_to_vec(&c.arg(1))?;
         let nt = match c.arg(2) {
             Value::Obj(o) => Some(o),
@@ -939,8 +996,10 @@ fn setup_reflect(it: &mut Interp) {
     it.def_method(&r, "getOwnPropertyDescriptor", 2, object_get_own_desc);
     it.def_method(&r, "isExtensible", 1, object_is_extensible);
     it.def_method(&r, "preventExtensions", 1, |it, c| {
-        object_prevent_ext(it, c)?;
-        Ok(Value::Bool(true))
+        if !matches!(c.arg(0), Value::Obj(_)) {
+            return it.type_error("Reflect.preventExtensions called on non-object");
+        }
+        Ok(Value::Bool(object_prevent_ext(it, c).is_ok()))
     });
     it.def_method(&r, "ownKeys", 1, |it, c| {
         let Value::Obj(o) = c.arg(0) else { return it.type_error("Reflect.ownKeys called on non-object") };

@@ -844,7 +844,18 @@ fn array_iter_next(it: &mut Interp, c: &Call) -> Res {
         Value::Num(n) => n as u8,
         _ => 1,
     };
-    let len = if let Value::Obj(to) = &t {
+    if i == usize::MAX {
+        return Ok(it.make_iter_result(Value::Undefined, true));
+    }
+    let typed = t.as_obj().and_then(super::binary::view_of);
+    if let Some(v) = &typed {
+        if v.is_oob() {
+            return it.type_error("typed array is detached or out of bounds");
+        }
+    }
+    let len = if let Some(v) = &typed {
+        Some(v.len0())
+    } else if let Value::Obj(to) = &t {
         match &to.borrow().class {
             Class::Array(a) => Some(a.len()),
             _ => None,

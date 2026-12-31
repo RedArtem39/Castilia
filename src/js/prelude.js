@@ -1448,18 +1448,7 @@
   expose('webkitCancelAnimationFrame', G.cancelAnimationFrame);
   expose('MediaQueryListEvent', class MediaQueryListEvent extends Event {});
 
-  // ---- Typed array algorithms that build new arrays ----------------------------
-  const TAP = Object.getPrototypeOf(Uint8Array.prototype);
-  const taNew = (ta, n) => new ta.constructor(n);
   const def = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false });
-  def(TAP, 'map', function (f, t) { const r = taNew(this, this.length); for (let i = 0; i < this.length; i++) r[i] = f.call(t, this[i], i, this); return r; });
-  def(TAP, 'filter', function (f, t) { const out = []; for (let i = 0; i < this.length; i++) if (f.call(t, this[i], i, this)) out.push(this[i]); return new this.constructor(out); });
-  def(TAP, 'reverse', function () { for (let i = 0, j = this.length - 1; i < j; i++, j--) { const x = this[i]; this[i] = this[j]; this[j] = x; } return this; });
-  def(TAP, 'sort', function (cmp) { const a = Array.from(this).sort(cmp || ((x, y) => (x < y ? -1 : x > y ? 1 : 0))); for (let i = 0; i < a.length; i++) this[i] = a[i]; return this; });
-  def(TAP, 'copyWithin', function (t, s, e) { const a = Array.prototype.copyWithin.call(Array.from(this), t, s, e); for (let i = 0; i < a.length; i++) this[i] = a[i]; return this; });
-  def(TAP, 'toReversed', function () { return this.slice().reverse(); });
-  def(TAP, 'toSorted', function (c) { return this.slice().sort(c); });
-  def(TAP, 'with', function (i, v) { const r = this.slice(); r[i < 0 ? this.length + i : i] = v; return r; });
 
   // ---- Encoding (bytes) ----------------------------------------------------------
   const bytesOf = (buf) => {

@@ -10,7 +10,34 @@ pub fn setup(it: &mut Interp) {
     it.global_fn("btoa", 1, btoa);
     it.global_fn("structuredClone", 1, |it, c| {
         let mut seen = Vec::new();
-        clone_value(it, &c.arg(0), &mut seen)
+        let mut moved = Vec::new();
+        if let Value::Obj(opts) = c.arg(1) {
+            let t = it.get_obj(&opts, &Key::str("transfer"), &c.arg(1))?;
+            if !t.is_undefined() {
+                for x in it.iter_to_vec(&t)? {
+                    let ok = matches!(&x, Value::Obj(o) if matches!(&o.borrow().class, Class::ArrayBuffer(b) if !b.borrow().shared && !b.borrow().detached));
+                    if !ok {
+                        return Err(it.error_ctl("DataCloneError", "Value is not a transferable ArrayBuffer"));
+                    }
+                    let o = x.as_obj().expect("buffer").clone();
+                    if seen.iter().any(|(a, _): &(Obj, Obj)| a.ptr_eq(&o)) {
+                        return Err(it.error_ctl("DataCloneError", "ArrayBuffer is listed twice in the transfer list"));
+                    }
+                    let data = match &o.borrow().class {
+                        Class::ArrayBuffer(b) => b.borrow().data.clone(),
+                        _ => Vec::new(),
+                    };
+                    let n = it.new_array_buffer(data);
+                    seen.push((o.clone(), n));
+                    moved.push(x);
+                }
+            }
+        }
+        let r = clone_value(it, &c.arg(0), &mut seen)?;
+        for x in moved {
+            it.detach_buffer(&x)?;
+        }
+        Ok(r)
     });
     let perf = it.new_object();
     let g = it.global.clone();
@@ -459,6 +486,39 @@ fn clone_value(it: &mut Interp, v: &Value, seen: &mut Vec<(Obj, Obj)>) -> Res {
         Class::Str(s) => K::Prim(Class::Str(s.clone())),
         Class::Bool(b) => K::Prim(Class::Bool(*b)),
         Class::Node(_) => return Err(it.error_ctl("DataCloneError", "Node could not be cloned.")),
+        Class::ArrayBuffer(b) => {
+            let b = b.clone();
+            if b.borrow().detached {
+                return Err(it.error_ctl("DataCloneError", "An ArrayBuffer is detached and could not be cloned."));
+            }
+            let n = if b.borrow().shared {
+                it.alloc(Object::new(o.borrow().proto.clone(), Class::ArrayBuffer(b)))
+            } else {
+                let (data, max) = (b.borrow().data.clone(), b.borrow().max);
+                let n = it.new_array_buffer(data);
+                if let Class::ArrayBuffer(nb) = &n.borrow().class {
+                    nb.borrow_mut().max = max;
+                }
+                n
+            };
+            seen.push((o.clone(), n.clone()));
+            return Ok(Value::Obj(n));
+        }
+        Class::Typed(v) | Class::DataView(v) => {
+            let v = (**v).clone();
+            let is_dv = matches!(o.borrow().class, Class::DataView(_));
+            let nb = clone_value(it, &Value::Obj(v.buffer.clone()), seen)?;
+            let Some(nbo) = nb.as_obj().cloned() else { return Ok(Value::Undefined) };
+            let bytes = match &nbo.borrow().class {
+                Class::ArrayBuffer(b) => b.clone(),
+                _ => return Ok(Value::Undefined),
+            };
+            let view = super::binary::View { bytes, buffer: nbo, ..v };
+            let class = if is_dv { Class::DataView(Box::new(view)) } else { Class::Typed(Box::new(view)) };
+            let n = it.alloc(Object::new(o.borrow().proto.clone(), class));
+            seen.push((o.clone(), n.clone()));
+            return Ok(Value::Obj(n));
+        }
         _ => K::Plain,
     };
     match k {

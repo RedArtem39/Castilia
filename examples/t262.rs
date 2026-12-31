@@ -78,7 +78,7 @@ var $262 = {
   global: globalThis,
   gc: function () {},
   evalScript: function (src) { return (0, eval)(src); },
-  detachArrayBuffer: function (b) { if (typeof structuredClone === 'function') structuredClone(b, { transfer: [b] }); else throw new Test262Error('detachArrayBuffer unsupported'); },
+  detachArrayBuffer: function (b) { if (!b.detached) structuredClone(b, { transfer: [b] }); return null; },
   createRealm: function () { throw new Test262Error('createRealm unsupported'); },
   agent: {},
   IsHTMLDDA: undefined,

@@ -152,8 +152,8 @@ impl Interp {
                 }
             }
             Class::Typed(v) => {
-                if let Some(i) = key.as_index() {
-                    return v.get_value(i).map(|n| Prop { slot: Slot::Data(n), flags: WRITABLE | ENUMERABLE | CONFIGURABLE });
+                if let Some(n) = crate::js::builtins::binary::canonical_numeric(key) {
+                    return crate::js::builtins::binary::valid_index(v, n).and_then(|i| v.get_value(i)).map(|n| Prop { slot: Slot::Data(n), flags: WRITABLE | ENUMERABLE | CONFIGURABLE });
                 }
             }
             Class::Str(s) => {
@@ -267,7 +267,7 @@ impl Interp {
                 out.push(Key::str("length"));
             }
             Class::Typed(v) => {
-                for i in 0..v.len {
+                for i in 0..v.len0() {
                     out.push(Key::S(Rc::from(i.to_string())));
                 }
             }
@@ -286,6 +286,11 @@ impl Interp {
             }
             let kv = self.key_to_value(key);
             return Ok(self.call(&trap, Value::Obj(h), &[Value::Obj(t), kv])?.truthy());
+        }
+        if let Class::Typed(v) = &o.borrow().class {
+            if let Some(n) = crate::js::builtins::binary::canonical_numeric(key) {
+                return Ok(crate::js::builtins::binary::valid_index(v, n).is_none());
+            }
         }
         let mut ob = o.borrow_mut();
         if let Class::Array(a) = &mut ob.class {
@@ -400,6 +405,11 @@ impl Interp {
             if matches!(cur.borrow().class, Class::Function(_)) {
                 self.materialize(&cur, key);
             }
+            if let Class::Typed(v) = &cur.borrow().class {
+                if let Some(n) = crate::js::builtins::binary::canonical_numeric(key) {
+                    return Ok(crate::js::builtins::binary::valid_index(v, n).and_then(|i| v.get_value(i)).unwrap_or(Value::Undefined));
+                }
+            }
             if let Some(p) = self.own_prop(&cur, key) {
                 return match p.slot {
                     Slot::Data(v) => Ok(v),
@@ -489,7 +499,7 @@ impl Interp {
                 }
                 Class::Typed(v) => {
                     let i = *n as usize;
-                    if i as f64 == *n {
+                    if i as f64 == *n && !(i == 0 && n.is_sign_negative()) {
                         return Ok(v.get_value(i).unwrap_or(Value::Undefined));
                     }
                 }
@@ -508,14 +518,19 @@ impl Interp {
     }
 
     pub fn set_member(&mut self, base: &Value, k: &Value, v: Value) -> Res<()> {
+        self.set_member_r(base, k, v).map(|_| ())
+    }
+
+    /// `base[k] = v`; false when the assignment was rejected (strict code throws).
+    pub fn set_member_r(&mut self, base: &Value, k: &Value, v: Value) -> Res<bool> {
         if let (Value::Obj(o), Value::Num(n), Value::Num(x)) = (base, k, &v) {
             if let Class::Typed(view) = &o.borrow().class
                 && !view.kind.is_big()
             {
                 let i = *n as usize;
-                if i as f64 == *n {
+                if i as f64 == *n && !(i == 0 && n.is_sign_negative()) {
                     view.set(i, *x);
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }
@@ -526,27 +541,28 @@ impl Interp {
                 if i as f64 == *n {
                     if i < a.len() {
                         a[i] = v;
-                        return Ok(());
+                        return Ok(true);
                     }
                     if i == a.len() && ob.extensible {
                         if let Class::Array(a) = &mut ob.class {
                             a.push(v);
                         }
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
             }
         }
         let key = self.to_key(k)?;
-        self.set_v(base, key, v)
+        self.set_v_r(base, key, v)
     }
 
     pub fn set_v(&mut self, target: &Value, key: Key, v: Value) -> Res<()> {
+        self.set_v_r(target, key, v).map(|_| ())
+    }
+
+    pub fn set_v_r(&mut self, target: &Value, key: Key, v: Value) -> Res<bool> {
         match target {
-            Value::Obj(o) => {
-                self.set_obj(o, key, v, target)?;
-                Ok(())
-            }
+            Value::Obj(o) => self.set_obj(o, key, v, target),
             Value::Undefined | Value::Null => {
                 let k = match &key {
                     Key::S(s) => s.to_string(),
@@ -554,29 +570,18 @@ impl Interp {
                 };
                 Err(self.error_ctl("TypeError", &format!("Cannot set properties of {} (setting '{}')", self.describe(target), k)))
             }
-            _ => Ok(()),
+            _ => {
+                let o = self.to_object(target)?;
+                self.set_obj(&o, key, v, target)
+            }
         }
     }
 
     pub fn set_obj(&mut self, o: &Obj, key: Key, v: Value, receiver: &Value) -> Res<bool> {
         // typed array elements: numeric keys never create properties
-        if let Some(i) = key.as_index() {
-            let typed = match &o.borrow().class {
-                Class::Typed(view) => Some(view.kind.is_big()),
-                _ => None,
-            };
-            if let Some(big) = typed {
-                if big {
-                    let b = crate::js::builtins::number::to_bigint_strict(self, &v)?;
-                    if let Class::Typed(view) = &o.borrow().class {
-                        view.set_bits(i, b.to_u64_wrapping());
-                    }
-                } else {
-                    let n = self.to_number(&v)?;
-                    if let Class::Typed(view) = &o.borrow().class {
-                        view.set(i, n);
-                    }
-                }
+        if matches!(o.borrow().class, Class::Typed(_)) && matches!(receiver, Value::Obj(r) if r.ptr_eq(o)) {
+            if let Some(n) = crate::js::builtins::binary::canonical_numeric(&key) {
+                crate::js::builtins::binary::ta_set_elem(self, o, n, &v)?;
                 return Ok(true);
             }
         }
@@ -613,6 +618,20 @@ impl Interp {
                 let kv = self.key_to_value(&key);
                 let r = self.call(&trap, Value::Obj(handler), &[Value::Obj(target), kv, v, receiver.clone()])?;
                 return Ok(r.truthy());
+            }
+            let typed_valid = match &cur.borrow().class {
+                Class::Typed(tv) => crate::js::builtins::binary::canonical_numeric(&key).map(|n| crate::js::builtins::binary::valid_index(tv, n).is_some()),
+                _ => None,
+            };
+            match typed_valid {
+                Some(_) if matches!(receiver, Value::Obj(r) if r.ptr_eq(&cur)) => {
+                    let n = crate::js::builtins::binary::canonical_numeric(&key).unwrap_or(0.0);
+                    crate::js::builtins::binary::ta_set_elem(self, &cur, n, &v)?;
+                    return Ok(true);
+                }
+                Some(false) => return Ok(true),
+                Some(true) => break,
+                None => {}
             }
             if let Some(p) = self.own_prop(&cur, &key) {
                 if matches!(p.slot, Slot::Accessor(..)) && self.dom_accessor_on_non_node(&cur, receiver) {
@@ -689,6 +708,11 @@ impl Interp {
             }
             if matches!(cur.borrow().class, Class::Function(_)) {
                 self.materialize(&cur, key);
+            }
+            if let Class::Typed(v) = &cur.borrow().class {
+                if let Some(n) = crate::js::builtins::binary::canonical_numeric(key) {
+                    return Ok(crate::js::builtins::binary::valid_index(v, n).is_some());
+                }
             }
             if self.own_prop(&cur, key).is_some() {
                 return Ok(true);
