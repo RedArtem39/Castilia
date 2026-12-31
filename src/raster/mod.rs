@@ -140,6 +140,8 @@ impl Pixmap {
 #[derive(Default)]
 pub struct GlyphCache {
     masks: BTreeMap<(u32, u16, u32, u8, u8), Option<Rc<Mask>>>,
+    /// Finished box-shadow masks at the origin, by geometry (blurring is the slow part).
+    shadows: BTreeMap<[u32; 10], Rc<Mask>>,
 }
 
 impl GlyphCache {
@@ -223,6 +225,17 @@ struct State<'p> {
 impl State<'_> {
     fn clip(&self) -> &Clip {
         self.clips.last().unwrap()
+    }
+    /// Whether a box in user space (grown by `pad`) can touch the clip; always true under
+    /// transforms other than translation.
+    fn visible(&self, x: f32, y: f32, w: f32, h: f32, pad: f32) -> bool {
+        if !self.m.is_translate() {
+            return true;
+        }
+        let b = &self.clip().bounds;
+        let (x0, y0) = (x + self.m.0[4] - pad, y + self.m.0[5] - pad);
+        let (x1, y1) = (x0 + w + 2.0 * pad, y0 + h + 2.0 * pad);
+        x1 >= b.x0 as f32 && y1 >= b.y0 as f32 && x0 <= b.x1 as f32 && y0 <= b.y1 as f32
     }
     /// Composite a solid color through `mask` (device space) and the current clip.
     fn blend_mask(&mut self, mask: &Mask, color: u32) {
@@ -319,6 +332,16 @@ impl<'a> Painter<'a> {
     }
 
     fn command(&mut self, st: &mut State, cmd: &Command) {
+        // skip what cannot reach the clip (most of a long page)
+        let seen = match cmd {
+            Command::FillRect { rect, .. } | Command::Border { rect, .. } | Command::Image { rect, .. } | Command::Gradient { rect, .. } => st.visible(rect.x, rect.y, rect.width, rect.height, 2.0),
+            Command::Shadow { rect, dx, dy, blur, spread, .. } => st.visible(rect.x + dx, rect.y + dy, rect.width, rect.height, blur * 3.0 + spread.abs() + 2.0),
+            Command::Text { x, y, size, width, blur, text, .. } => st.visible(*x, *y, width.max(*size * text.chars().count() as f32), *size * 2.0, size + blur * 3.0 + 2.0),
+            _ => true,
+        };
+        if !seen {
+            return;
+        }
         match cmd {
             Command::FillRect { rect, color, radius } => {
                 let r = snap(rect);
@@ -345,7 +368,7 @@ impl<'a> Painter<'a> {
                 }
             }
             Command::Gradient { rect, angle, radial, stops, radius } => gradient(st, rect, *angle, *radial, stops, *radius),
-            Command::Shadow { rect, radius, dx, dy, blur, spread, color, inset } => shadow(st, rect, *radius, *dx, *dy, *blur, *spread, *color, *inset),
+            Command::Shadow { rect, radius, dx, dy, blur, spread, color, inset } => shadow(st, &mut self.cache.shadows, rect, *radius, *dx, *dy, *blur, *spread, *color, *inset),
             Command::PushClip { rect, radius } => {
                 let r = snap(rect);
                 let cur = st.clip().clone();
@@ -372,6 +395,7 @@ impl<'a> Painter<'a> {
                 st.clips.push(next);
                 st.frames.push(Frame::Clip);
             }
+            Command::Group { .. } | Command::EndGroup => {}
             Command::PopClip => {
                 if matches!(st.frames.last(), Some(Frame::Clip)) {
                     st.frames.pop();
@@ -755,8 +779,31 @@ fn color_at(stops: &[(f32, u32)], t: f32) -> u32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shadow(st: &mut State, rect: &Rect, radius: f32, dx: f32, dy: f32, blur: f32, spread: f32, color: u32, inset: bool) {
+#[allow(clippy::too_many_arguments)]
+fn shadow(st: &mut State, cache: &mut BTreeMap<[u32; 10], Rc<Mask>>, rect: &Rect, radius: f32, dx: f32, dy: f32, blur: f32, spread: f32, color: u32, inset: bool) {
     let r = snap(rect);
+    // a shadow wholly inside the clip, drawn without rotation or scaling, looks the same
+    // wherever it is: reuse its mask
+    let mut key = None;
+    if st.m.is_translate() {
+        let (tx, ty) = (st.m.0[4], st.m.0[5]);
+        let (ox, oy) = (r.x + tx, r.y + ty);
+        let (ix, iy) = (math::floor32(ox), math::floor32(oy));
+        let q = |v: f32| (math::round32(v * 4.0) as i32) as u32;
+        let b = st.clip().bounds;
+        let ext = spread.abs() + dx.abs().max(dy.abs()) + blur * 2.0 + 4.0;
+        let inside = ox - ext >= b.x0 as f32 && oy - ext >= b.y0 as f32 && ox + r.width + ext <= b.x1 as f32 && oy + r.height + ext <= b.y1 as f32;
+        if inside {
+            let k = [r.width.to_bits(), r.height.to_bits(), q(ox - ix), q(oy - iy), radius.to_bits(), dx.to_bits(), dy.to_bits(), blur.to_bits(), spread.to_bits(), inset as u32];
+            if let Some(m) = cache.get(&k) {
+                let (sx, sy) = (ix as i32, iy as i32);
+                let moved = Mask { area: IRect { x0: m.area.x0 + sx, y0: m.area.y0 + sy, x1: m.area.x1 + sx, y1: m.area.y1 + sy }, data: m.data.clone() };
+                st.blend_mask(&moved, color);
+                return;
+            }
+            key = Some((k, ix as i32, iy as i32));
+        }
+    }
     let sigma = blur / 2.0;
     let pad = math::ceil32(sigma * 3.0) as i32 + 2;
     let b = st.clip().bounds;
@@ -795,6 +842,13 @@ fn shadow(st: &mut State, rect: &Rect, radius: f32, dx: f32, dy: f32, blur: f32,
         }
     }
     st.blend_mask(&m, color);
+    if let Some((k, sx, sy)) = key {
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        let a = m.area;
+        cache.insert(k, Rc::new(Mask { area: IRect { x0: a.x0 - sx, y0: a.y0 - sy, x1: a.x1 - sx, y1: a.y1 - sy }, data: m.data }));
+    }
 }
 
 #[cfg(test)]

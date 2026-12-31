@@ -143,7 +143,9 @@ impl Interp {
         for o in &mut self.dom.observers {
             o.targets.retain(|t| !is_freed(&t.0));
         }
-        self.dom.rects.retain(|k, _| !is_freed(k));
+        if self.dom.rects.keys().any(is_freed) {
+            alloc::rc::Rc::make_mut(&mut self.dom.rects).retain(|k, _| !is_freed(k));
+        }
         self.dom.computed.retain(|k, _| !is_freed(k));
         self.dom.style_cache = None;
         self.dom.version += 1;

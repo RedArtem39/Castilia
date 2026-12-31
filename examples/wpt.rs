@@ -138,7 +138,7 @@ fn real_main() -> i32 {
         config.max_stack_bytes = 64 << 20;
         let started = std::time::Instant::now();
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            load_page_with(&mut fetcher, &url, 800.0, &fonts, LoadOptions { config, code_memory: Some(Box::new(codemem::HostCodeMemory)), interrupt: Some(Box::new(deadline::Deadline::per_task(Duration::from_secs(5)))) })
+            load_page_with(&mut fetcher, &url, 800.0, &fonts, LoadOptions { config, code_memory: Some(Box::new(codemem::HostCodeMemory)), interrupt: Some(Box::new(deadline::Deadline::per_task(Duration::from_secs(5)))), skip_layout: false })
         }));
         let mut loaded = match loaded {
             Ok(Ok(l)) => l,

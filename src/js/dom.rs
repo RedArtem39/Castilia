@@ -78,7 +78,7 @@ pub struct DomState {
     pub listener_seq: u32,
     pub selector_cache: BTreeMap<String, Rc<Vec<Complex>>>,
     pub cookie: String,
-    pub rects: BTreeMap<usize, [f32; 4]>,
+    pub rects: Rc<BTreeMap<usize, [f32; 4]>>,
     pub viewport: (f32, f32),
     pub scroll: (f32, f32),
     /// Largest scroll offsets per scroll container (document root = viewport) from the last layout.
@@ -124,7 +124,7 @@ impl Default for DomState {
             listener_seq: 0,
             selector_cache: BTreeMap::new(),
             cookie: String::new(),
-            rects: BTreeMap::new(),
+            rects: Rc::new(BTreeMap::new()),
             viewport: (1024.0, 768.0),
             scroll: (0.0, 0.0),
             scroll_limits: alloc::collections::BTreeMap::new(),

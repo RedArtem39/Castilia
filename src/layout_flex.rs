@@ -159,8 +159,31 @@ impl<'a> Ctx<'a> {
                 Dim::MaxContent | Dim::FitContent if row => Some(self.intrinsic(b).1),
                 _ => None,
             };
+            // a definite cross size gives the main size through the aspect ratio
+            let ratio_base = |this: &mut Self| -> Option<f32> {
+                let r = st.aspect_ratio.filter(|r| *r > 0.0)?;
+                let (cdim, cpb) = if row { (&st.height, items[i].pb_cross) } else { (&st.width, items[i].pb_cross) };
+                let cbase = if row { ch_known } else { Some(cw) };
+                if cdim.has_percent() && cbase.is_none() {
+                    return None;
+                }
+                let c = match cdim {
+                    Dim::Len(..) | Dim::Func(..) => cdim.resolve(cbase.unwrap_or(0.0))?,
+                    _ => return None,
+                };
+                let c_border = if st.border_box { c } else { c + cpb };
+                let main = if st.border_box && !st.aspect_auto {
+                    if row { c_border * r } else { c_border / r }
+                } else {
+                    let cc = (c_border - cpb).max(0.0);
+                    (if row { cc * r } else { cc / r }) + pb
+                };
+                let _ = this;
+                Some(main)
+            };
             let base = match base {
                 Some(v) => v,
+                None if ratio_base(self).is_some() => ratio_base(self).unwrap_or(0.0),
                 None => {
                     if row {
                         self.intrinsic(b).1
@@ -189,8 +212,23 @@ impl<'a> Ctx<'a> {
                                 _ => content_min,
                             }
                         }
-                    } else {
+                    } else if st.overflow_y.clips() {
                         0.0
+                    } else {
+                        // content size suggestion: the content height at the item's width
+                        let cross_w = match cross_avail {
+                            Some(w) => (w - items[i].mg[3] - items[i].mg[1]).max(0.0),
+                            None => cw,
+                        };
+                        let stretch = self.item_align(st, s) == Align::Stretch && st.width.is_auto();
+                        let args = Args { avail_w: cross_w, cb_h: None, forced_w: if stretch { Some(cross_w) } else { None }, forced_h: None, shrink: !stretch };
+                        let saved = self.ignore_height.replace(b.id);
+                        let content_min = self.layout_box(b, &args, None, false).h;
+                        self.ignore_height = saved;
+                        match size_dim {
+                            Dim::Len(..) | Dim::Func(..) => resolve(size_dim).map_or(content_min, |v| content_min.min(to_border(v))),
+                            _ => content_min,
+                        }
                     }
                 }
                 Dim::MinContent if row => self.intrinsic(b).0,
@@ -212,7 +250,42 @@ impl<'a> Ctx<'a> {
 
         // Collect into lines.
         let mut lines: Vec<Vec<usize>> = Vec::new();
+        let pack = |limit: f32| -> Vec<Vec<usize>> {
+            let mut out: Vec<Vec<usize>> = Vec::new();
+            let mut cur: Vec<usize> = Vec::new();
+            let mut used = 0.0f32;
+            for i in 0..items.len() {
+                let outer = items[i].hypo + items[i].mg[ma] + items[i].mg[mb_];
+                if !cur.is_empty() && used + gap_main + outer > limit + 0.01 {
+                    out.push(core::mem::take(&mut cur));
+                    used = 0.0;
+                }
+                used += if cur.is_empty() { outer } else { gap_main + outer };
+                cur.push(i);
+            }
+            if !cur.is_empty() {
+                out.push(cur);
+            }
+            out
+        };
+        if wrap
+            && s.flex_balance
+            && let Some(avail) = main_avail
+            && !items.is_empty()
         {
+            // balance: the shortest line length that still gives the line count
+            let want = if s.flex_line_count > 0 { (s.flex_line_count as usize).min(items.len()) } else { pack(avail).len() };
+            let (mut lo, mut hi) = (0.0f32, items.iter().map(|it| it.hypo + it.mg[ma] + it.mg[mb_] + gap_main).sum::<f32>().max(avail));
+            for _ in 0..40 {
+                let mid = (lo + hi) / 2.0;
+                if pack(mid).len() <= want {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            lines = pack(hi);
+        } else {
             let mut cur: Vec<usize> = Vec::new();
             let mut used = 0.0f32;
             for i in 0..items.len() {

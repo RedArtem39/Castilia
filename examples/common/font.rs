@@ -1,6 +1,38 @@
 use castilia::{Font, FontMetrics, css::{FontFace, FontFamily}};
 use fontdb::{Database, Family, Query, Style, Weight};
-use std::{cell::RefCell, collections::{BTreeMap, HashMap}, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeMap, HashMap}, hash::{BuildHasherDefault, Hash, Hasher}, rc::Rc};
+
+/// FxHash: a fast non-cryptographic hasher for the text caches.
+#[derive(Default)]
+struct Fx(u64);
+impl Hasher for Fx {
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut v = [0u8; 8];
+            v[..c.len()].copy_from_slice(c);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(v)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+
+/// Hash of everything about a font that changes measuring and shaping.
+fn font_key(font: &Font, letter_spacing: f32) -> u64 {
+    let mut h = Fx::default();
+    font.names.as_deref().hash(&mut h);
+    font.features.as_deref().hash(&mut h);
+    (font.family as u8, font.weight, font.italic, font.stretch, font.size.to_bits(), letter_spacing.to_bits()).hash(&mut h);
+    h.finish()
+}
+
+/// Cached text runs: by font, then by text.
+type RunCache<V> = RefCell<FxMap<u64, FxMap<Box<str>, V>>>;
 use ttf_parser::{Face, GlyphId, Tag};
 
 /// A parsed font. Only the tables needed for measuring are read (cmap, hmtx/HVAR, hhea/OS2,
@@ -15,7 +47,17 @@ struct Fnt {
 
 impl Fnt {
     fn parse(data: Vec<u8>, index: u32) -> Option<Fnt> {
-        let data: &'static [u8] = Box::leak(data.into_boxed_slice());
+        // font data is leaked so faces can borrow it; leak each distinct file once per process
+        // (views and test runners create many font sets)
+        thread_local! {
+            static LEAKED: RefCell<FxMap<u64, &'static [u8]>> = RefCell::new(FxMap::default());
+        }
+        let mut h = Fx::default();
+        h.write_u64(data.len() as u64);
+        h.write(&data[..data.len().min(1 << 16)]);
+        h.write(&data[data.len().saturating_sub(1 << 16)..]);
+        let key = h.finish();
+        let data: &'static [u8] = LEAKED.with(|m| *m.borrow_mut().entry(key).or_insert_with(|| Box::leak(data.into_boxed_slice())));
         let face = Face::parse(data, index).ok()?;
         let upem = face.units_per_em() as f32;
         if upem <= 0.0 {
@@ -91,7 +133,10 @@ pub struct SystemFont {
     system_names: HashMap<String, String>,
     named: RefCell<HashMap<(String, u16, bool), Option<Rc<Fnt>>>>,
     web: RefCell<BTreeMap<String, Vec<WebFace>>>,
-    chains: RefCell<HashMap<(Option<Rc<str>>, u8, u16, bool, u16), Rc<[Entry]>>>,
+    /// Fallback chain and primary font, by `chain_key`.
+    chains: RefCell<FxMap<u64, (Rc<[Entry]>, Rc<Fnt>)>>,
+    widths: RunCache<f32>,
+    shapes: RunCache<Rc<[castilia::raster::Glyph]>>,
     images: RefCell<BTreeMap<String, (f32, f32)>>,
 }
 
@@ -168,7 +213,9 @@ impl SystemFont {
             system_names,
             named: RefCell::new(HashMap::new()),
             web: RefCell::new(BTreeMap::new()),
-            chains: RefCell::new(HashMap::new()),
+            chains: RefCell::new(FxMap::default()),
+            widths: RefCell::new(FxMap::default()),
+            shapes: RefCell::new(FxMap::default()),
             images: RefCell::new(BTreeMap::new()),
         })
     }
@@ -242,7 +289,14 @@ impl SystemFont {
     }
 
     fn chain(&self, font: &Font) -> Rc<[Entry]> {
-        let key = (font.names.clone(), font.family as u8, font.weight, font.italic, font.stretch);
+        self.chain_and_primary(font).0
+    }
+
+    fn chain_and_primary(&self, font: &Font) -> (Rc<[Entry]>, Rc<Fnt>) {
+        let mut h = Fx::default();
+        font.names.as_deref().hash(&mut h);
+        (font.family as u8, font.weight, font.italic, font.stretch).hash(&mut h);
+        let key = h.finish();
         if let Some(c) = self.chains.borrow().get(&key) {
             return c.clone();
         }
@@ -262,14 +316,14 @@ impl SystemFont {
         }
         out.push(Entry { font: self.generic(font.family, font.weight, font.italic), range: none, features: None });
         let chain: Rc<[Entry]> = Rc::from(out);
-        self.chains.borrow_mut().insert(key, chain.clone());
-        chain
+        let primary = chain.iter().find(|e| e.covers(' ')).unwrap_or(&chain[chain.len() - 1]).font.clone();
+        self.chains.borrow_mut().insert(key, (chain.clone(), primary.clone()));
+        (chain, primary)
     }
 
     /// The primary font: the first one in the chain that has a space glyph (Blink's rule).
     fn primary(&self, font: &Font) -> Rc<Fnt> {
-        let chain = self.chain(font);
-        chain.iter().find(|e| e.covers(' ')).unwrap_or(&chain[chain.len() - 1]).font.clone()
+        self.chain_and_primary(font).1
     }
 
     /// `@font-face` rules with the downloaded fonts embedded, for SVG output.
@@ -515,7 +569,18 @@ impl FontMetrics for SystemFont {
     }
 
     fn text_width_font(&self, text: &str, font: &Font) -> f32 {
-        width_with(&self.chain(font), text, font)
+        let key = font_key(font, 0.0);
+        if let Some(w) = self.widths.borrow().get(&key).and_then(|m| m.get(text)) {
+            return *w;
+        }
+        let w = width_with(&self.chain(font), text, font);
+        let mut c = self.widths.borrow_mut();
+        let m = c.entry(key).or_default();
+        if m.len() > 200_000 {
+            m.clear();
+        }
+        m.insert(text.into(), w);
+        w
     }
 
     fn line_height(&self, size: f32) -> f32 {
@@ -548,6 +613,8 @@ impl FontMetrics for SystemFont {
             range: face.unicode_range.clone(),
         });
         self.chains.borrow_mut().clear();
+        self.widths.borrow_mut().clear();
+        self.shapes.borrow_mut().clear();
         true
     }
 
@@ -587,8 +654,8 @@ impl ttf_parser::OutlineBuilder for Outline<'_> {
     fn close(&mut self) {}
 }
 
-impl castilia::raster::GlyphSource for SystemFont {
-    fn shape(&self, text: &str, font: &Font, letter_spacing: f32) -> Vec<castilia::raster::Glyph> {
+impl SystemFont {
+    fn shape_uncached(&self, text: &str, font: &Font, letter_spacing: f32) -> Vec<castilia::raster::Glyph> {
         let chain = self.chain(font);
         let (placed, _) = place(&chain, text, font, letter_spacing);
         placed
@@ -607,6 +674,23 @@ impl castilia::raster::GlyphSource for SystemFont {
                 })
             })
             .collect()
+    }
+}
+
+impl castilia::raster::GlyphSource for SystemFont {
+    fn shape(&self, text: &str, font: &Font, letter_spacing: f32) -> Vec<castilia::raster::Glyph> {
+        let key = font_key(font, letter_spacing);
+        if let Some(g) = self.shapes.borrow().get(&key).and_then(|m| m.get(text)) {
+            return g.to_vec();
+        }
+        let g = self.shape_uncached(text, font, letter_spacing);
+        let mut c = self.shapes.borrow_mut();
+        let m = c.entry(key).or_default();
+        if m.len() > 50_000 {
+            m.clear();
+        }
+        m.insert(text.into(), Rc::from(g.as_slice()));
+        g
     }
 
     fn outline(&self, face: u32, glyph: u16, size: f32, path: &mut castilia::raster::path::Path) -> bool {

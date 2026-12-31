@@ -55,7 +55,9 @@ pub struct Page {
     sheet_cache: RefCell<Option<(String, Rc<StyleSheet>)>>,
     runtime: Runtime,
     pub scripts: ScriptReport,
-    layout_rects: RefCell<Option<BTreeMap<usize, [f32; 4]>>>,
+    layout_rects: RefCell<Option<Rc<BTreeMap<usize, [f32; 4]>>>>,
+    /// Layout results reused by the next layout where nothing changed.
+    layout_cache: RefCell<crate::layout::LayoutCache>,
     image_sizes: BTreeMap<String, (f32, f32)>,
 }
 
@@ -108,6 +110,7 @@ impl Page {
             runtime: Runtime::with_config(&options.config),
             scripts: ScriptReport::default(),
             layout_rects: RefCell::new(None),
+            layout_cache: RefCell::new(crate::layout::LayoutCache::default()),
             image_sizes: BTreeMap::new(),
         };
         if let Some(mem) = options.code_memory {
@@ -238,6 +241,9 @@ impl Page {
 
     /// Record intrinsic image sizes (keyed by `src` as written in the document) used by layout.
     pub fn set_image_sizes(&mut self, sizes: BTreeMap<String, (f32, f32)>) {
+        if sizes != self.image_sizes {
+            self.layout_cache.borrow_mut().clear();
+        }
         self.image_sizes = sizes;
     }
 
@@ -594,6 +600,15 @@ impl Page {
         sheet
     }
 
+    /// Whether the document's styles mention `needle` (such as `:hover`): user-interface state
+    /// that no selector looks at needs no new layout.
+    pub fn styles_mention(&self, needle: &str) -> bool {
+        let _ = self.stylesheet_with("");
+        self.sheet_cache.borrow().as_ref().is_none_or(|(text, _)| text.contains(needle))
+            || self.document.adopted_css.values().any(|t| t.contains(needle))
+            || crate::shadow::compose(&self.document).is_some()
+    }
+
     /// `@font-face` rules of the current document styles.
     pub fn font_faces(&self) -> Vec<crate::css::FontFace> {
         self.stylesheet_with("").font_faces.clone()
@@ -632,6 +647,23 @@ impl Page {
         self.render_viewport(Viewport::new(viewport_width, 768.0), fonts)
     }
 
+    /// Geometry scripts read (`getBoundingClientRect`...) from a display list that moved
+    /// without a new layout (scrolling).
+    /// Forget kept layout results (fonts or other inputs layout cannot see changed).
+    pub fn clear_layout_cache(&self) {
+        self.layout_cache.borrow_mut().clear();
+    }
+
+    /// (reused, computed) box layouts since the cache was made.
+    pub fn layout_cache_stats(&self) -> (usize, usize) {
+        let c = self.layout_cache.borrow();
+        (c.hits, c.misses)
+    }
+
+    pub fn refresh_rects(&self, list: &DisplayList) {
+        *self.layout_rects.borrow_mut() = Some(Rc::new(Runtime::rects_from_hits(&self.document, &list.hit_regions)));
+    }
+
     pub fn render_viewport(&self, viewport: Viewport, fonts: &impl FontMetrics) -> DisplayList {
         // selectors see the focus scripts set
         let mut ui = self.document.ui.get();
@@ -645,13 +677,15 @@ impl Page {
             None => (&self.document, ""),
         };
         let sheet = self.stylesheet_with(extra);
+        // shadow trees are composed into a new document each time: no reuse across layouts
+        let cache = if composed.is_none() { Some(&self.layout_cache) } else { None };
         let list = if self.image_sizes.is_empty() {
-            render_document(doc, &sheet, viewport, fonts)
+            crate::render_document_cached(doc, &sheet, viewport, fonts, cache)
         } else {
             let wrapped = crate::layout::WithImageSizes { inner: fonts, sizes: &self.image_sizes };
-            render_document(doc, &sheet, viewport, &wrapped)
+            crate::render_document_cached(doc, &sheet, viewport, &wrapped, cache)
         };
-        *self.layout_rects.borrow_mut() = Some(Runtime::rects_from_hits(&self.document, &list.hit_regions));
+        *self.layout_rects.borrow_mut() = Some(Rc::new(Runtime::rects_from_hits(&self.document, &list.hit_regions)));
         list
     }
 }

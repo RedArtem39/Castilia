@@ -157,7 +157,7 @@ impl Runtime {
         self.interp.dom.viewport = (w, h);
     }
 
-    pub fn set_layout(&mut self, rects: BTreeMap<usize, [f32; 4]>) {
+    pub fn set_layout(&mut self, rects: Rc<BTreeMap<usize, [f32; 4]>>) {
         self.interp.dom.rects = rects;
     }
 
@@ -409,6 +409,12 @@ impl Runtime {
             merge(h.node, h.rect.x, h.rect.y, h.rect.x + h.rect.width, h.rect.y + h.rect.height, &mut r);
         }
         // propagate to ancestors lacking their own region
+        let mut has_own = alloc::vec![false; document.nodes.len()];
+        for h in hits {
+            if let Some(v) = has_own.get_mut(h.node) {
+                *v = true;
+            }
+        }
         let ids: Vec<usize> = r.keys().copied().collect();
         for id in ids {
             let b = r[&id];
@@ -419,7 +425,7 @@ impl Runtime {
                     break;
                 }
                 depth += 1;
-                if !hits.iter().any(|h| h.node == p) || !r.contains_key(&p) {
+                if !has_own.get(p).copied().unwrap_or(false) || !r.contains_key(&p) {
                     merge(p, b[0], b[1], b[0] + b[2], b[1] + b[3], &mut r);
                 } else {
                     break;

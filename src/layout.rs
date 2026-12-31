@@ -152,12 +152,57 @@ pub trait FontMetrics {
     }
 }
 
+/// Offset of a viewport-sticky box for the scrollport `area`.
+fn sticky_shift(g: &ScrollGroup, area: Rect) -> (f32, f32) {
+    let (r, cb) = (g.natural, g.cb);
+    let [top, right, bottom, left] = g.insets;
+    let (mut dx, mut dy) = (0.0f32, 0.0f32);
+    if let Some(t) = top {
+        if r.y < area.y + t {
+            dy = (area.y + t - r.y).min((cb.y + cb.height - r.y - r.height).max(0.0));
+        }
+    } else if let Some(b) = bottom {
+        let limit = area.y + area.height - b;
+        if r.y + r.height > limit {
+            dy = -((r.y + r.height - limit).min((r.y - cb.y).max(0.0)));
+        }
+    }
+    if let Some(l) = left {
+        if r.x < area.x + l {
+            dx = (area.x + l - r.x).min((cb.x + cb.width - r.x - r.width).max(0.0));
+        }
+    } else if let Some(rr) = right {
+        let limit = area.x + area.width - rr;
+        if r.x + r.width > limit {
+            dx = -((r.x + r.width - limit).min((r.x - cb.x).max(0.0)));
+        }
+    }
+    (dx, dy)
+}
+
 /// Lowest painted edge, honouring clip rectangles (transformed content is ignored).
 fn content_bottom(commands: &[Command]) -> f32 {
     let mut clips: Vec<f32> = Vec::new();
     let mut transforms = 0usize;
     let mut bottom = 0.0f32;
+    let mut groups: Vec<bool> = Vec::new();
+    let mut fixed = 0usize;
     for c in commands {
+        match c {
+            Command::Group { fixed: f, .. } => {
+                groups.push(*f);
+                fixed += *f as usize;
+                continue;
+            }
+            Command::EndGroup => {
+                if groups.pop() == Some(true) {
+                    fixed -= 1;
+                }
+                continue;
+            }
+            _ if fixed > 0 => continue,
+            _ => {}
+        }
         let b = match c {
             Command::FillRect { rect, .. } | Command::Border { rect, .. } | Command::Image { rect, .. } | Command::Gradient { rect, .. } => rect.y + rect.height,
             Command::Text { y, size, .. } => y + size * 1.2,
@@ -300,6 +345,13 @@ pub enum Command {
         radius: f32,
     },
     PopClip,
+    /// Start of content that moves with the viewport scroll after layout (`position: fixed`
+    /// and viewport-`sticky` boxes); see [`DisplayList::rescroll`]. Painters ignore it.
+    Group {
+        id: u32,
+        fixed: bool,
+    },
+    EndGroup,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -316,6 +368,10 @@ pub struct DisplayList {
     pub scrollers: Vec<Scroller>,
     /// Computed `cursor` of hit-testable nodes that set one (index into `css::CURSORS`).
     pub cursors: alloc::collections::BTreeMap<NodeId, u8>,
+    /// Fixed and viewport-sticky content, moved by [`DisplayList::rescroll`].
+    pub groups: Vec<ScrollGroup>,
+    /// Viewport scroll offset the commands are positioned for.
+    pub scroll_pos: (f32, f32),
 }
 
 /// A scroll container found by layout (page coordinates, before transforms).
@@ -344,9 +400,82 @@ impl Scroller {
 pub struct HitRegion {
     pub rect: Rect,
     pub node: NodeId,
+    /// Scroll group (`Command::Group` id) the region moves with, 0 for none.
+    pub group: u32,
+}
+
+/// Content whose position depends on the viewport scroll offset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollGroup {
+    pub id: u32,
+    pub node: NodeId,
+    /// `position: fixed` (moves with the scroll) or viewport-`sticky` (clamped).
+    pub fixed: bool,
+    /// Offset applied so far.
+    pub offset: (f32, f32),
+    /// Sticky: border box when not stuck, the containing block, and resolved insets
+    /// (top, right, bottom, left).
+    pub natural: Rect,
+    pub cb: Rect,
+    pub insets: [Option<f32>; 4],
 }
 
 impl DisplayList {
+    /// Move fixed and viewport-sticky content to where it belongs at viewport scroll `scroll`
+    /// (viewport `vw` x `vh`) without laying out again. Returns whether anything moved.
+    pub fn rescroll(&mut self, scroll: (f32, f32), vw: f32, vh: f32) -> bool {
+        let (ox, oy) = self.scroll_pos;
+        self.scroll_pos = scroll;
+        if self.groups.is_empty() {
+            return false;
+        }
+        let mut delta: alloc::collections::BTreeMap<u32, (f32, f32)> = alloc::collections::BTreeMap::new();
+        for g in self.groups.iter_mut() {
+            let want = if g.fixed {
+                (g.offset.0 + scroll.0 - ox, g.offset.1 + scroll.1 - oy)
+            } else {
+                sticky_shift(g, Rect { x: scroll.0, y: scroll.1, width: vw, height: vh })
+            };
+            let d = (want.0 - g.offset.0, want.1 - g.offset.1);
+            g.offset = want;
+            if d != (0.0, 0.0) {
+                delta.insert(g.id, d);
+            }
+        }
+        if delta.is_empty() {
+            return false;
+        }
+        let mut stack: Vec<(f32, f32)> = Vec::new();
+        let (mut tx, mut ty) = (0.0f32, 0.0f32);
+        for c in self.commands.iter_mut() {
+            match c {
+                Command::Group { id, .. } => {
+                    let d = delta.get(id).copied().unwrap_or((0.0, 0.0));
+                    stack.push(d);
+                    tx += d.0;
+                    ty += d.1;
+                }
+                Command::EndGroup => {
+                    if let Some(d) = stack.pop() {
+                        tx -= d.0;
+                        ty -= d.1;
+                    }
+                }
+                _ if tx != 0.0 || ty != 0.0 => translate_cmd(c, tx, ty),
+                _ => {}
+            }
+        }
+        for h in self.hit_regions.iter_mut() {
+            if h.group != 0
+                && let Some(d) = delta.get(&h.group)
+            {
+                h.rect.x += d.0;
+                h.rect.y += d.1;
+            }
+        }
+        true
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         self.hit_regions.iter().rev().find(|r| r.rect.contains(x, y)).map(|r| r.node)
     }
@@ -399,7 +528,7 @@ fn translate_cmd(c: &mut Command, dx: f32, dy: f32) {
             m[4] += dx - (m[0] * dx + m[2] * dy);
             m[5] += dy - (m[1] * dx + m[3] * dy);
         }
-        Command::PopClip | Command::PopTransform => {}
+        Command::PopClip | Command::PopTransform | Command::Group { .. } | Command::EndGroup => {}
     }
 }
 
@@ -499,7 +628,7 @@ pub(crate) struct Pending {
     pub fixed: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Out {
     pub w: f32,
     pub h: f32,
@@ -521,6 +650,8 @@ pub(crate) struct Out {
     /// content painted later in tree order) but is not a stacking context for its descendants.
     pub z_auto: bool,
     pub float_bottom: f32,
+    /// Scroll group this box's content forms (fixed / viewport-sticky), 0 for none.
+    pub group: u32,
 }
 
 impl Out {
@@ -545,6 +676,15 @@ impl Out {
                 }
             }
             p.translate(dx, dy);
+            if child.group != 0 {
+                p.cmds.insert(0, Command::Group { id: child.group, fixed: child.group & 1 == 1 });
+                p.cmds.push(Command::EndGroup);
+                for h in p.hits.iter_mut() {
+                    if h.group == 0 {
+                        h.group = child.group;
+                    }
+                }
+            }
             self.layers.push((z, p));
         } else if child.z_auto {
             paint.translate(dx, dy);
@@ -624,6 +764,7 @@ impl Floats {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Args {
     pub avail_w: f32,
     pub cb_h: Option<f32>,
@@ -653,9 +794,392 @@ pub(crate) struct Ctx<'a> {
     pub fieldset_gap: Option<(f32, f32, f32)>,
     /// Offsets of `position: sticky` boxes computed from a previous layout pass.
     pub sticky: Option<&'a alloc::collections::BTreeMap<NodeId, (f32, f32)>>,
+    /// Scroll groups handed out so far.
+    pub groups: Vec<ScrollGroup>,
+    /// Results of earlier layouts of this document.
+    pub cache: Option<&'a core::cell::RefCell<LayoutCache>>,
+    /// Lay this box out as if its `height` were `auto` (content size suggestions).
+    pub ignore_height: Option<NodeId>,
 }
 
 pub(crate) const MAX_DEPTH: usize = 90;
+
+/// Small fast hash (FxHash) for layout cache keys.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Fx(pub u64);
+impl Fx {
+    pub fn u(&mut self, v: u64) -> &mut Self {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        self
+    }
+    pub fn s(&mut self, t: &str) -> &mut Self {
+        self.u(t.len() as u64);
+        for c in t.as_bytes().chunks(8) {
+            let mut b = [0u8; 8];
+            b[..c.len()].copy_from_slice(c);
+            self.u(u64::from_le_bytes(b));
+        }
+        self
+    }
+}
+
+/// Layout results kept between layouts of the same document: boxes whose subtree (DOM and
+/// computed styles) did not change and that are laid out with the same constraints reuse their
+/// previous result. Scripts that touch one part of the page, `:hover` styles and similar small
+/// changes then lay out only what changed and its ancestors.
+#[derive(Default)]
+pub struct LayoutCache {
+    global: u64,
+    /// Subtree signature of every node for the current layout.
+    pub(crate) sig: Vec<u64>,
+    prev_styles: Option<Styles>,
+    style_ids: Vec<[u32; 3]>,
+    next_id: u32,
+    old: alloc::collections::BTreeMap<(NodeId, u64), (u64, Out)>,
+    new: alloc::collections::BTreeMap<(NodeId, u64), (u64, Out)>,
+    intr_old: alloc::collections::BTreeMap<usize, (u64, (f32, f32))>,
+    intr_new: alloc::collections::BTreeMap<usize, (u64, (f32, f32))>,
+    pub hits: usize,
+    pub misses: usize,
+    /// Per node: hash of the node itself (kind, tag, attributes, text) and of its child list.
+    own: Vec<u64>,
+    kids: Vec<u64>,
+    prev_ui: Option<crate::dom::UiState>,
+    /// Sheet id, viewport, form values and quirks of the last styling.
+    prev_inputs: u64,
+}
+
+/// What the next style pass may reuse.
+pub(crate) enum StylePlan {
+    Full,
+    /// Old styles and the nodes that must be restyled (with their subtrees).
+    Partial(Styles, Vec<bool>),
+}
+
+/// Results bigger than this (commands) are not kept; their children are.
+const CACHE_MAX_CMDS: usize = 4000;
+
+impl core::fmt::Debug for LayoutCache {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "LayoutCache({} boxes)", self.old.len())
+    }
+}
+
+impl LayoutCache {
+    pub fn clear(&mut self) {
+        *self = LayoutCache::default();
+    }
+
+    /// Before styling: find what changed since the last layout (DOM, user-interface state) and
+    /// decide whether the old styles can be reused for the rest.
+    pub(crate) fn plan_style(&mut self, doc: &Document, sheet: &crate::css::StyleSheet, viewport: Viewport) -> StylePlan {
+        let n = doc.nodes.len();
+        let mut own = alloc::vec![0u64; n];
+        let mut kids = alloc::vec![0u64; n];
+        for (i, node) in doc.nodes.iter().enumerate() {
+            let mut h = Fx::default();
+            match &node.kind {
+                NodeKind::Element { tag, attributes } => {
+                    h.u(1).s(tag);
+                    for (k, v) in attributes {
+                        h.s(k).s(v);
+                    }
+                }
+                NodeKind::Text(t) => {
+                    h.u(2).s(t);
+                }
+                NodeKind::Comment(_) => {
+                    h.u(3);
+                }
+                NodeKind::Document => {
+                    h.u(4);
+                }
+                NodeKind::Fragment => {
+                    h.u(5);
+                }
+            }
+            h.u(node.parent.map(|p| p as u64 + 1).unwrap_or(0));
+            own[i] = h.0;
+            let mut k = Fx::default();
+            for &c in &node.children {
+                k.u(c as u64);
+            }
+            kids[i] = k.0;
+        }
+        let prev_own = core::mem::replace(&mut self.own, own);
+        let prev_kids = core::mem::replace(&mut self.kids, kids);
+        let ui = doc.ui.get();
+        let prev_ui = self.prev_ui.replace(ui);
+        let mut g = Fx::default();
+        g.u(sheet.id).u(viewport.width.to_bits() as u64).u(viewport.height.to_bits() as u64).u(doc.quirks as u64);
+        for (k, v) in &doc.values {
+            g.u(*k as u64).s(v);
+        }
+        let inputs = core::mem::replace(&mut self.prev_inputs, g.0);
+        let Some(prev_ui) = prev_ui else { return StylePlan::Full };
+        if inputs != g.0 || sheet.uses_relational || (sheet.uses_focus_within && prev_ui.focus != ui.focus) || prev_own.len() > n || self.prev_styles.is_none() {
+            return StylePlan::Full;
+        }
+        let mut roots = alloc::vec![false; n];
+        let mark = |roots: &mut Vec<bool>, i: NodeId| {
+            if i >= n {
+                return;
+            }
+            roots[i] = true;
+            // sibling combinators: later siblings may match differently
+            if doc.nodes[i].tag().is_some()
+                && let Some(p) = doc.nodes[i].parent
+            {
+                let sibs = &doc.nodes[p].children;
+                if let Some(pos) = sibs.iter().position(|&c| c == i) {
+                    for &c in &sibs[pos + 1..] {
+                        roots[c] = true;
+                    }
+                }
+            }
+        };
+        for i in 0..n {
+            let fresh = i >= prev_own.len();
+            if fresh || prev_own[i] != self.own[i] {
+                mark(&mut roots, i);
+                // text changes can flip `:empty` and similar on the parent
+                if matches!(doc.nodes[i].kind, NodeKind::Text(_))
+                    && let Some(p) = doc.nodes[i].parent
+                {
+                    mark(&mut roots, p);
+                }
+            }
+            if fresh || prev_kids.get(i) != self.kids.get(i) {
+                mark(&mut roots, i);
+            }
+        }
+        let chain = |n0: Option<NodeId>| -> Vec<NodeId> {
+            let mut v = Vec::new();
+            let mut cur = n0;
+            while let Some(id) = cur {
+                if id >= n || v.len() > 4096 {
+                    break;
+                }
+                v.push(id);
+                cur = doc.nodes[id].parent;
+            }
+            v
+        };
+        let mut ui_pair = |a: Option<NodeId>, b: Option<NodeId>, roots: &mut Vec<bool>| {
+            if a == b {
+                return;
+            }
+            let (ca, cb) = (chain(a), chain(b));
+            for &x in ca.iter().filter(|x| !cb.contains(x)).chain(cb.iter().filter(|x| !ca.contains(x))) {
+                mark(roots, x);
+            }
+        };
+        ui_pair(prev_ui.hover, ui.hover, &mut roots);
+        ui_pair(prev_ui.active, ui.active, &mut roots);
+        if prev_ui.focus != ui.focus || prev_ui.focus_visible != ui.focus_visible {
+            for f in [prev_ui.focus, ui.focus].into_iter().flatten() {
+                mark(&mut roots, f);
+            }
+        }
+        if prev_ui.target != ui.target {
+            for t in [prev_ui.target, ui.target].into_iter().flatten() {
+                mark(&mut roots, t);
+            }
+        }
+        // a dirty node restyles its whole subtree (descendant combinators)
+        let mut dirty = roots;
+        let mut stack = alloc::vec![(doc.root, false)];
+        while let Some((id, inherited)) = stack.pop() {
+            if id >= n {
+                continue;
+            }
+            let d = inherited || dirty[id];
+            dirty[id] = d;
+            for &c in &doc.nodes[id].children {
+                stack.push((c, d));
+            }
+        }
+        let Some(old) = self.prev_styles.take() else { return StylePlan::Full };
+        StylePlan::Partial(old, dirty)
+    }
+
+    /// Compute subtree signatures for a new layout with `styles`. `changed` says which styles
+    /// differ from the previous ones when the style pass knows (incremental styling).
+    pub(crate) fn begin(&mut self, doc: &Document, styles: &Styles, viewport: Viewport, changed: Option<&[[bool; 3]]>) {
+        let n = doc.nodes.len();
+        let mut g = Fx::default();
+        g.u(viewport.width.to_bits() as u64).u(viewport.height.to_bits() as u64).u(doc.quirks as u64);
+        for (k, v) in &doc.values {
+            g.u(*k as u64).s(v);
+        }
+        for (k, v) in &doc.selections {
+            g.u(*k as u64).u(v.0 as u64).u(v.1 as u64).u(v.2 as u64);
+        }
+        for (k, v) in &doc.scroll {
+            if *k != doc.root {
+                g.u(*k as u64).u(v.0.to_bits() as u64).u(v.1.to_bits() as u64);
+            }
+        }
+        if g.0 != self.global {
+            let next = self.next_id;
+            self.clear();
+            self.next_id = next;
+            self.global = g.0;
+        }
+        // stable ids for unchanged computed styles
+        let mut ids = alloc::vec![[0u32; 3]; n];
+        for (i, slot) in ids.iter_mut().enumerate() {
+            for (k, id) in slot.iter_mut().enumerate() {
+                let pick = |st: &Styles| -> Option<*const Style> {
+                    let v = match k {
+                        0 => st.nodes.get(i),
+                        1 => st.before.get(i),
+                        _ => st.after.get(i),
+                    };
+                    v.and_then(|s| s.as_deref()).map(|s| s as *const Style)
+                };
+                let Some(cur) = pick(styles) else { continue };
+                let same = match changed {
+                    Some(c) => c.get(i).is_some_and(|c| !c[k]),
+                    // SAFETY: pointers into live `Styles` values borrowed for this call
+                    None => self.prev_styles.as_ref().and_then(pick).is_some_and(|old| unsafe { *old == *cur }),
+                };
+                let prev = self.style_ids.get(i).map(|p| p[k]).unwrap_or(0);
+                *id = if same && prev != 0 {
+                    prev
+                } else {
+                    self.next_id += 1;
+                    self.next_id
+                };
+            }
+        }
+        // post-order over the light tree
+        let mut sig = alloc::vec![0u64; n];
+        let mut order = Vec::with_capacity(n);
+        let mut stack = alloc::vec![doc.root];
+        while let Some(id) = stack.pop() {
+            if id >= n {
+                continue;
+            }
+            order.push(id);
+            stack.extend(doc.nodes[id].children.iter().copied());
+        }
+        for &id in order.iter().rev() {
+            let node = &doc.nodes[id];
+            let mut h = Fx::default();
+            match &node.kind {
+                NodeKind::Element { tag, attributes } => {
+                    h.u(1).s(tag);
+                    for (k, v) in attributes {
+                        h.s(k).s(v);
+                    }
+                    if tag == "li"
+                        && let Some(p) = node.parent
+                    {
+                        // list numbers come from the siblings and the list's attributes
+                        let pos = doc.nodes[p].children.iter().position(|&c| c == id).unwrap_or(0);
+                        h.u(pos as u64);
+                        if let NodeKind::Element { attributes, .. } = &doc.nodes[p].kind {
+                            for (k, v) in attributes {
+                                h.s(k).s(v);
+                            }
+                        }
+                    }
+                }
+                NodeKind::Text(t) => {
+                    h.u(2).s(t);
+                }
+                NodeKind::Comment(_) => {
+                    h.u(3);
+                }
+                NodeKind::Document => {
+                    h.u(4);
+                }
+                NodeKind::Fragment => {
+                    h.u(5);
+                }
+            }
+            let [a, b, c] = ids[id];
+            h.u(a as u64).u(b as u64).u(c as u64);
+            for &c in &node.children {
+                h.u(sig.get(c).copied().unwrap_or(0));
+            }
+            sig[id] = h.0 | 1;
+        }
+        self.sig = sig;
+        self.style_ids = ids;
+        self.new.clear();
+        self.intr_new.clear();
+    }
+
+    /// The layout is done: keep what was used or computed, and the styles to compare against.
+    pub(crate) fn end(&mut self, styles: Styles) {
+        self.old = core::mem::take(&mut self.new);
+        self.intr_old = core::mem::take(&mut self.intr_new);
+        self.prev_styles = Some(styles);
+    }
+
+    fn args_key(a: &Args, fl: bool) -> u64 {
+        let o = |v: Option<f32>| v.map(|v| v.to_bits() as u64 + 1).unwrap_or(0);
+        let mut h = Fx::default();
+        h.u(a.avail_w.to_bits() as u64).u(o(a.cb_h)).u(o(a.forced_w)).u(o(a.forced_h)).u(a.shrink as u64).u(fl as u64);
+        h.0
+    }
+
+    fn get(&mut self, id: NodeId, key: u64) -> Option<Out> {
+        let sig = *self.sig.get(id)?;
+        if sig == 0 {
+            return None;
+        }
+        if let Some((s, o)) = self.new.get(&(id, key))
+            && *s == sig
+        {
+            self.hits += 1;
+            return Some(o.clone());
+        }
+        let (s, o) = self.old.remove(&(id, key))?;
+        if s != sig {
+            return None;
+        }
+        self.hits += 1;
+        let r = o.clone();
+        self.new.insert((id, key), (s, o));
+        Some(r)
+    }
+
+    fn put(&mut self, id: NodeId, key: u64, out: &Out) {
+        let Some(&sig) = self.sig.get(id) else { return };
+        if sig == 0 {
+            return;
+        }
+        let size = out.paint.cmds.len() + out.layers.iter().map(|l| l.1.cmds.len()).sum::<usize>();
+        if size > CACHE_MAX_CMDS {
+            return;
+        }
+        self.misses += 1;
+        self.new.insert((id, key), (sig, out.clone()));
+    }
+
+    pub(crate) fn intrinsic(&mut self, key: usize, id: NodeId) -> Option<(f32, f32)> {
+        let sig = *self.sig.get(id)?;
+        if let Some((s, v)) = self.intr_old.get(&key)
+            && *s == sig
+        {
+            let v = *v;
+            self.intr_new.insert(key, (sig, v));
+            return Some(v);
+        }
+        None
+    }
+
+    pub(crate) fn put_intrinsic(&mut self, key: usize, id: NodeId, v: (f32, f32)) {
+        if let Some(&sig) = self.sig.get(id)
+            && sig != 0
+        {
+            self.intr_new.insert(key, (sig, v));
+        }
+    }
+}
 
 pub(crate) fn collapse(a: f32, b: f32) -> f32 {
     if a >= 0.0 && b >= 0.0 {
@@ -690,6 +1214,10 @@ pub fn layout(doc: &Document, styles: &Styles, viewport: Viewport, fonts: &dyn F
 
 /// [`layout`] with the offsets of sticky boxes (from [`sticky_offsets`] on a first pass).
 pub fn layout_sticky(doc: &Document, styles: &Styles, viewport: Viewport, fonts: &dyn FontMetrics, sticky: Option<&alloc::collections::BTreeMap<NodeId, (f32, f32)>>) -> DisplayList {
+    layout_with_cache(doc, styles, viewport, fonts, sticky, None)
+}
+
+pub(crate) fn layout_with_cache(doc: &Document, styles: &Styles, viewport: Viewport, fonts: &dyn FontMetrics, sticky: Option<&alloc::collections::BTreeMap<NodeId, (f32, f32)>>, cache: Option<&core::cell::RefCell<LayoutCache>>) -> DisplayList {
     let mut ctx = Ctx {
         sticky,
         doc,
@@ -702,8 +1230,15 @@ pub fn layout_sticky(doc: &Document, styles: &Styles, viewport: Viewport, fonts:
         cell_border_skip: None,
         containers: Vec::new(),
         fieldset_gap: None,
+        groups: Vec::new(),
+        cache: if sticky.is_some() { None } else { cache },
+        ignore_height: None,
     };
     ctx.layout_document()
+}
+
+fn is_table_like(d: Display) -> bool {
+    matches!(d, Display::Table | Display::InlineTable | Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableColumn | Display::TableCaption)
 }
 
 pub(crate) fn text_of(doc: &Document, id: NodeId) -> Option<&str> {
@@ -714,6 +1249,29 @@ pub(crate) fn text_of(doc: &Document, id: NodeId) -> Option<&str> {
 }
 
 impl<'a> Ctx<'a> {
+    /// A new scroll group; odd ids are fixed, even ids sticky.
+    fn new_group(&mut self, node: NodeId, fixed: bool) -> u32 {
+        let id = (self.groups.len() as u32 + 1) * 2 + fixed as u32;
+        self.groups.push(ScrollGroup { id, node, fixed, offset: (0.0, 0.0), natural: Rect::default(), cb: Rect::default(), insets: [None; 4] });
+        id
+    }
+
+    /// No ancestor below `body` clips overflow: the box sticks to the viewport.
+    fn viewport_sticky(&self, id: NodeId) -> bool {
+        let mut cur = self.doc.nodes[id].parent;
+        while let Some(p) = cur {
+            if p == self.doc.body || self.doc.nodes[p].tag() == Some("html") || p == self.doc.root {
+                return true;
+            }
+            let s = self.st.get(p);
+            if s.overflow_x.clips() || s.overflow_y.clips() {
+                return false;
+            }
+            cur = self.doc.nodes[p].parent;
+        }
+        true
+    }
+
     pub fn style(&self, bx: Bx) -> &'a Style {
         let st: &'a Styles = self.st;
         match bx.pseudo {
@@ -887,7 +1445,8 @@ impl<'a> Ctx<'a> {
         // the scrollable height also covers content overflowing the root box
         // (`html { height: 100% }` with a long body), except what clips cut off
         let height = out.h.max(content_bottom(&commands));
-        DisplayList { width: vw, height: math::ceil32(height.max(0.0)), background, commands, hit_regions: hits, container_sizes: core::mem::take(&mut self.containers), scrollers: Vec::new(), cursors: alloc::collections::BTreeMap::new() }
+        let scroll_pos = doc.scroll.get(&doc.root).copied().unwrap_or((0.0, 0.0));
+        DisplayList { width: vw, height: math::ceil32(height.max(0.0)), background, commands, hit_regions: hits, container_sizes: core::mem::take(&mut self.containers), scrollers: Vec::new(), cursors: alloc::collections::BTreeMap::new(), groups: core::mem::take(&mut self.groups), scroll_pos }
     }
 
     /// Lay out pending absolutely positioned boxes inside the containing block `cb`
@@ -907,7 +1466,14 @@ impl<'a> Ctx<'a> {
                 }
                 let (vsx, vsy) = self.doc.scroll.get(&self.doc.root).copied().unwrap_or((0.0, 0.0));
                 let cbr = if p.fixed { Rect { x: vsx, y: vsy, width: self.vp.width, height: self.vp.height } } else { cb };
-                let (child, (x, y)) = self.layout_abs(p.bx, cbr, p.x, p.y);
+                let (mut child, (x, y)) = self.layout_abs(p.bx, cbr, p.x, p.y);
+                if p.fixed && p.bx.pseudo == 0 {
+                    // fixed boxes are stacking contexts; their content moves with the scroll
+                    if child.z.is_none() {
+                        child.z = Some(0);
+                    }
+                    child.group = self.new_group(p.bx.id, true);
+                }
                 out.absorb(child, x, y);
             }
             if keep_fixed {
@@ -917,6 +1483,57 @@ impl<'a> Ctx<'a> {
             let (fixed, other): (Vec<_>, Vec<_>) = fresh.into_iter().partition(|p| p.fixed);
             out.abs.extend(other);
             queue = fixed;
+        }
+    }
+
+    /// Absolutely positioned boxes whose containing block is a positioned inline box of this
+    /// run: place them against the padding box of the inline's first and last fragments.
+    fn place_inline_cb_abs(&mut self, r: &mut crate::layout_inline::InlineOut) {
+        if r.abs.is_empty() {
+            return;
+        }
+        let pending = core::mem::take(&mut r.abs);
+        for p in pending {
+            // nearest positioned ancestor among the inline boxes around it
+            let mut cb_node = None;
+            let mut cur = self.doc.nodes.get(p.bx.id).and_then(|n| n.parent);
+            while let Some(a) = cur {
+                let st = self.st.get(a);
+                if st.display != Display::Inline || self.tag(Bx::node(a)).is_none() {
+                    break;
+                }
+                if st.position != Position::Static {
+                    cb_node = Some(a);
+                    break;
+                }
+                cur = self.doc.nodes[a].parent;
+            }
+            let Some(a) = cb_node.filter(|_| !p.fixed) else {
+                r.abs.push(p);
+                continue;
+            };
+            let frags: Vec<Rect> = r.paint.hits.iter().chain(r.layers.iter().flat_map(|l| l.1.hits.iter())).filter(|h| h.node == a).map(|h| h.rect).collect();
+            let (Some(first), Some(last)) = (frags.first().copied(), frags.last().copied()) else {
+                r.abs.push(p);
+                continue;
+            };
+            let st = self.st.get(a);
+            let bw = |i: usize| if st.border_style[i].visible() { st.border_width[i] } else { 0.0 };
+            let rtl = st.rtl;
+            let (x0, x1) = if rtl { (last.x, first.x + first.width) } else { (first.x, last.x + last.width) };
+            let (x0, x1) = (x0 + bw(3), x1 - bw(1));
+            let top = frags.iter().map(|f| f.y).fold(f32::MAX, f32::min) + bw(0);
+            let bottom = frags.iter().map(|f| f.y + f.height).fold(f32::MIN, f32::max) - bw(2);
+            let cb = Rect { x: x0, y: top, width: (x1 - x0).max(0.0), height: (bottom - top).max(0.0) };
+            let (mut child, (x, y)) = self.layout_abs(p.bx, cb, p.x, p.y);
+            if child.z.is_none() {
+                child.z_auto = true;
+            }
+            let mut holder = Out::default();
+            holder.absorb(child, x, y);
+            r.paint.append(holder.paint, 0.0, 0.0);
+            r.layers.extend(holder.layers);
+            r.abs.extend(holder.abs);
         }
     }
 
@@ -931,7 +1548,10 @@ impl<'a> Ctx<'a> {
         let _ = (&padding, &border);
         let mut args = Args { avail_w: cb.width, cb_h: Some(cb.height), forced_w: None, forced_h: None, shrink: true };
         let replaced = self.is_replaced(bx);
-        if s.width.is_auto() && !replaced {
+        // with an aspect ratio a definite size in one axis sets the other instead of the insets
+        let ratio = s.aspect_ratio.is_some_and(|r| r > 0.0) && !replaced;
+        let height_definite = !s.height.is_auto() && (!s.height.has_percent() || cb.height > 0.0);
+        if s.width.is_auto() && !replaced && !(ratio && height_definite) {
             if let (Some(l), Some(r)) = (left, right) {
                 args.forced_w = Some((cb.width - l - r - margin.l - margin.r).max(0.0));
                 args.shrink = false;
@@ -940,7 +1560,8 @@ impl<'a> Ctx<'a> {
                 args.avail_w = (cb.width - used).max(0.0);
             }
         }
-        if s.height.is_auto() && !replaced && let (Some(t), Some(b)) = (top, bottom) {
+        let width_set = !s.width.is_auto() || (left.is_some() && right.is_some());
+        if s.height.is_auto() && !replaced && !(ratio && width_set) && let (Some(t), Some(b)) = (top, bottom) {
             args.forced_h = Some((cb.height - t - b - margin.t - margin.b).max(0.0));
         }
         let out = self.layout_box(bx, &args, None, false);
@@ -991,10 +1612,59 @@ impl<'a> Ctx<'a> {
             return Out::default();
         }
         let s = self.style(bx);
+        let mut fl = fl;
+        // floats that ended above the box cannot change its layout
+        let floats_empty = |fl: &Option<(&mut Floats, f32, f32)>| fl.as_ref().is_none_or(|(f, _, y)| f.list.iter().all(|b| b.y1 <= *y));
+        let float_count = |fl: &Option<(&mut Floats, f32, f32)>| fl.as_ref().map(|f| f.0.list.len()).unwrap_or(0);
+        let floats_before = float_count(&fl);
+        let key = match self.cache {
+            Some(_) if bx.pseudo == 0 && bx.id < self.doc.nodes.len() && !is_root && self.ignore_height != Some(bx.id) && self.cell_border_skip.is_none() && self.fieldset_gap.is_none() && floats_empty(&fl) => Some(LayoutCache::args_key(a, fl.is_some())),
+            _ => None,
+        };
+        if let (Some(k), Some(c)) = (key, self.cache)
+            && let Some(o) = c.borrow_mut().get(bx.id, k)
+        {
+            return o;
+        }
+        let (groups, containers) = (self.groups.len(), self.containers.len());
         self.depth += 1;
-        let out = self.layout_box_inner(bx, s, a, fl, is_root);
+        let inner_fl = fl.as_mut().map(|(f, x, y)| (&mut **f, *x, *y));
+        let out = self.layout_box_inner(bx, s, a, inner_fl, is_root);
         self.depth -= 1;
+        if let (Some(k), Some(c)) = (key, self.cache)
+            && self.groups.len() == groups
+            && self.containers.len() == containers
+            && float_count(&fl) == floats_before
+            && self.depth + 1 < MAX_DEPTH
+        {
+            c.borrow_mut().put(bx.id, k, &out);
+        }
         out
+    }
+
+    /// Border-box width of a non-replaced box with `aspect-ratio`, `width: auto` and a definite
+    /// height: the height through the ratio, at least the min-content width.
+    fn ratio_width(&mut self, bx: Bx, s: &Style, a: &Args, hpb: f32, vpb: f32) -> Option<f32> {
+        let r = s.aspect_ratio.filter(|r| *r > 0.0)?;
+        if !s.width.is_auto() || s.display == Display::Inline || is_table_like(s.display) {
+            return None;
+        }
+        let h = match a.forced_h {
+            Some(fh) => fh,
+            None => {
+                let h = match &s.height {
+                    Dim::Len(_, pct) if *pct != 0.0 && a.cb_h.is_none() => None,
+                    Dim::Auto => None,
+                    d => d.resolve(a.cb_h.unwrap_or(0.0)),
+                }?;
+                if s.border_box { h } else { h + vpb }
+            }
+        };
+        let mut w = if s.border_box && !s.aspect_auto { h * r } else { (h - vpb).max(0.0) * r + hpb };
+        if s.min_width.is_auto() && !s.overflow_x.clips() {
+            w = w.max(self.intrinsic(bx).0.max(hpb));
+        }
+        Some(w)
     }
 
     fn block_width(&mut self, bx: Bx, s: &Style, a: &Args, margin: &Box4, hpb: f32, is_table: bool) -> f32 {
@@ -1069,6 +1739,8 @@ impl<'a> Ctx<'a> {
             fw.max(0.0)
         } else if let Some((rw, _)) = rsize {
             rw + hpb
+        } else if let Some(w) = self.ratio_width(bx, s, a, hpb, vpb) {
+            w
         } else {
             self.block_width(bx, s, a, &margin, hpb, is_table)
         };
@@ -1113,10 +1785,13 @@ impl<'a> Ctx<'a> {
         // ---- height ----
         let origin_x = border.l + padding.l;
         let origin_y = border.t + padding.t;
+        let ignore_h = self.ignore_height == Some(bx.id) && bx.pseudo == 0;
         let height_resolved = match &s.height {
+            _ if ignore_h => None,
             Dim::Len(_, pct) if *pct != 0.0 && a.cb_h.is_none() => None,
             d => d.resolve(a.cb_h.unwrap_or(0.0)),
         };
+        let mut ratio_h = false;
         let content_h_known: Option<f32> = if let Some(fh) = a.forced_h {
             Some((fh - vpb).max(0.0))
         } else if let Some(h) = height_resolved {
@@ -1128,7 +1803,8 @@ impl<'a> Ctx<'a> {
             && r > 0.0
             && s.display != Display::Inline
         {
-            Some(content_w / r)
+            ratio_h = true;
+            Some(if s.border_box && !s.aspect_auto { (border_w / r - vpb).max(0.0) } else { content_w / r })
         } else {
             None
         };
@@ -1174,6 +1850,8 @@ impl<'a> Ctx<'a> {
                         Some((f, x, y)) if !is_bfc => (f, x + origin_x, y + origin_y),
                         _ => (&mut own_floats, 0.0, 0.0),
                     };
+                    // a ratio-sized box measures its content without the last child's bottom margin
+                    let collapse_bottom = collapse_bottom || (ratio_h && padding.b == 0.0 && border.b == 0.0);
                     let fa = FlowArgs { cw: content_w, collapse_top, collapse_bottom, cb_h: content_h_known };
                     let r = self.layout_flow(bx, s, &fa, floats, fox, foy);
                     content_h = r.h;
@@ -1194,7 +1872,8 @@ impl<'a> Ctx<'a> {
                 }
             }
             if let Some(h) = content_h_known {
-                content_h = h;
+                // a height from the aspect ratio still grows to fit the content (automatic minimum)
+                content_h = if ratio_h && s.min_height.is_auto() && !s.overflow_y.clips() { h.max(content_h) } else { h };
             }
         }
         let mut border_h = content_h + vpb;
@@ -1245,7 +1924,7 @@ impl<'a> Ctx<'a> {
             out.paint.cmds.push(Command::PushClip { rect: clip_rect, radius: clip_radius });
         }
         if s.pointer_events {
-            out.paint.hits.push(HitRegion { rect, node: bx.id });
+            out.paint.hits.push(HitRegion { rect, node: bx.id, group: 0 });
         }
         if let Some((lo, _)) = legend {
             let mut tmp = Out::default();
@@ -1361,7 +2040,14 @@ impl<'a> Ctx<'a> {
             out.z_auto = true;
         }
         let mut shift = (0.0, 0.0);
-        if s.position == Position::Sticky
+        if s.position == Position::Sticky && bx.pseudo == 0 && !is_root && self.viewport_sticky(bx.id) {
+            // stuck against the viewport: positioned after layout, at every scroll offset
+            if out.z.is_none() {
+                out.z = Some(0);
+                out.z_auto = false;
+            }
+            out.group = self.new_group(bx.id, false);
+        } else if s.position == Position::Sticky
             && bx.pseudo == 0
             && let Some(o) = self.sticky.and_then(|m| m.get(&bx.id))
         {
@@ -1656,7 +2342,8 @@ impl<'a> Ctx<'a> {
                     let escapes = at_top && fa.collapse_top;
                     let top_pad = if escapes { 0.0 } else { pending };
                     let y0 = cursor + top_pad;
-                    let r = self.layout_inline_run(items, s, cw, fa.cb_h, foy + y0, fl, fox);
+                    let mut r = self.layout_inline_run(items, s, cw, fa.cb_h, foy + y0, fl, fox);
+                    self.place_inline_cb_abs(&mut r);
                     flow.paint.append(r.paint, 0.0, y0);
                     float_paint.append(r.float_paint, 0.0, y0);
                     for (z, mut p) in r.layers {
@@ -1833,6 +2520,38 @@ impl<'a> Ctx<'a> {
 /// Where `position: sticky` boxes stick, given a layout without sticky offsets: each box moves to
 /// stay `top`/`bottom`/`left`/`right` inside its nearest scrollport (the viewport or an overflow
 /// container) without leaving its containing block.
+/// Fill in what viewport-sticky groups need to be placed at any scroll offset (from the
+/// unshifted layout), then place everything for the current scroll offset.
+pub fn init_scroll_groups(doc: &Document, styles: &Styles, viewport: Viewport, list: &mut DisplayList) {
+    if list.groups.is_empty() {
+        return;
+    }
+    let first = |list: &DisplayList, node: NodeId| list.hit_regions.iter().find(|h| h.node == node).map(|h| h.rect);
+    for i in 0..list.groups.len() {
+        let g = list.groups[i];
+        if g.fixed {
+            continue;
+        }
+        let Some(r) = list.hit_regions.iter().find(|h| h.node == g.node && h.group == g.id).map(|h| h.rect) else { continue };
+        let s = styles.get(g.node);
+        let mut cb = Rect { x: -1e9, y: -1e9, width: 2e9, height: 2e9 };
+        if let Some(parent) = doc.nodes[g.node].parent
+            && let Some(pr) = first(list, parent)
+        {
+            let ps = styles.get(parent);
+            let bw = |i: usize| if ps.border_style[i].visible() { ps.border_width[i] } else { 0.0 };
+            let pad = |i: usize| ps.padding[i].resolve(pr.width).unwrap_or(0.0);
+            cb = Rect { x: pr.x + bw(3) + pad(3), y: pr.y + bw(0) + pad(0), width: (pr.width - bw(1) - bw(3) - pad(1) - pad(3)).max(0.0), height: (pr.height - bw(0) - bw(2) - pad(0) - pad(2)).max(0.0) };
+        }
+        let g = &mut list.groups[i];
+        g.natural = r;
+        g.cb = cb;
+        g.insets = [s.top.resolve(viewport.height), s.right.resolve(viewport.width), s.bottom.resolve(viewport.height), s.left.resolve(viewport.width)];
+    }
+    let sp = list.scroll_pos;
+    list.rescroll(sp, viewport.width, viewport.height);
+}
+
 pub fn sticky_offsets(doc: &Document, styles: &Styles, viewport: Viewport, list: &DisplayList) -> alloc::collections::BTreeMap<NodeId, (f32, f32)> {
     let mut out = alloc::collections::BTreeMap::new();
     let mut boxes: alloc::collections::BTreeMap<NodeId, Rect> = alloc::collections::BTreeMap::new();
@@ -1841,7 +2560,7 @@ pub fn sticky_offsets(doc: &Document, styles: &Styles, viewport: Viewport, list:
     }
     let (sx, sy) = doc.scroll.get(&doc.root).copied().unwrap_or((0.0, 0.0));
     for (&id, &r) in &boxes {
-        if id >= doc.nodes.len() || styles.get(id).position != Position::Sticky {
+        if id >= doc.nodes.len() || styles.get(id).position != Position::Sticky || list.groups.iter().any(|g| g.node == id) {
             continue;
         }
         let s = styles.get(id);
