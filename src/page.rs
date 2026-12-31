@@ -656,8 +656,55 @@ impl Page {
             let wrapped = crate::layout::WithImageSizes { inner: fonts, sizes: &self.image_sizes };
             render_document(doc, &sheet, viewport, &wrapped)
         };
+        let mut list = list;
+        for (el, droot) in self.runtime.frames() {
+            if !self.document.in_main_document(el) {
+                continue;
+            }
+            self.paint_frame(&mut list, doc, &sheet, viewport, fonts, el, droot);
+        }
         *self.layout_rects.borrow_mut() = Some(Runtime::rects_from_hits(&self.document, &list.hit_regions));
         list
+    }
+
+    /// Paint the document of the iframe `el` into its content box.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_frame(&self, list: &mut DisplayList, doc: &crate::dom::Document, sheet: &crate::css::StyleSheet, viewport: Viewport, fonts: &impl FontMetrics, el: NodeId, droot: NodeId) {
+        let Some(r) = list.hit_regions.iter().rev().find(|h| h.node == el).map(|h| h.rect) else { return };
+        let Some(st) = crate::css::compute_node_style(doc, sheet, viewport, el) else { return };
+        if st.display == crate::css::Display::None {
+            return;
+        }
+        let pad = |d: &crate::css_values::Dim| match d {
+            crate::css_values::Dim::Len(px, pct) => px + pct * r.width / 100.0,
+            _ => 0.0,
+        };
+        let x = r.x + st.border_width[3] + pad(&st.padding[3]);
+        let y = r.y + st.border_width[0] + pad(&st.padding[0]);
+        let w = (r.width - st.border_width[1] - st.border_width[3] - pad(&st.padding[1]) - pad(&st.padding[3])).max(0.0);
+        let h = (r.height - st.border_width[0] - st.border_width[2] - pad(&st.padding[0]) - pad(&st.padding[2])).max(0.0);
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let sub = self.document.extract(droot);
+        let css = embedded_css(&sub, &alloc::collections::BTreeMap::new(), "");
+        let base = Rc::new(css::parse(&css));
+        let composed = crate::shadow::compose(&sub);
+        let (sdoc, ssheet) = match &composed {
+            Some(c) if !c.scoped.is_empty() => (&c.doc, Rc::new(crate::css::with_scoped(&base, &c.scoped))),
+            Some(c) => (&c.doc, base),
+            None => (&sub, base),
+        };
+        let inner = render_document(sdoc, &ssheet, Viewport::new(w, h), fonts);
+        let clip = crate::layout::Rect { x, y, width: w, height: h };
+        list.commands.push(crate::Command::PushClip { rect: clip, radius: 0.0 });
+        if inner.background >> 24 != 0 {
+            list.commands.push(crate::Command::FillRect { rect: clip, color: inner.background, radius: 0.0 });
+        }
+        list.commands.push(crate::Command::PushTransform { m: [1.0, 0.0, 0.0, 1.0, x, y] });
+        list.commands.extend(inner.commands);
+        list.commands.push(crate::Command::PopTransform);
+        list.commands.push(crate::Command::PopClip);
     }
 }
 

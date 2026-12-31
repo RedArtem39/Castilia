@@ -1479,7 +1479,25 @@ fn setup_document(it: &mut Interp, p: &Obj, fragment: &Obj) {
         it.ce_cloned(src, copy);
         Ok(it.wrap(copy))
     });
-    it.def_method(p, "adoptNode", 1, |_, c| Ok(c.arg(0)));
+    it.def_method(p, "adoptNode", 1, |it, c| {
+        let id = it.node_id(&c.arg(0))?;
+        let d = it.dom()?;
+        if d.nodes[id].kind == NodeKind::Document {
+            return Err(it.error_ctl("NotSupportedError", "Failed to execute 'adoptNode' on 'Document': The node provided is a document, which may not be adopted."));
+        }
+        if d.is_shadow_root(id) {
+            return Err(it.error_ctl("HierarchyRequestError", "Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted."));
+        }
+        let doc = this_doc(it, c)?;
+        let old = it.node_document(id);
+        if it.dom()?.nodes[id].parent.is_some() {
+            it.dom_remove(id)?;
+        }
+        if old != doc {
+            it.adopt_into(id, old, doc);
+        }
+        Ok(c.arg(0))
+    });
     it.def_method(p, "getElementsByTagName", 1, |it, c| {
         let t = it.arg_str(c, 0)?.to_ascii_lowercase();
         let root = this_doc(it, c)?;

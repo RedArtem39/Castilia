@@ -542,6 +542,9 @@ impl Interp {
 
     /// `onclick = fn` properties and inline `onclick="..."` attributes.
     fn invoke_handler_property(&mut self, current: &Value, ev: &Obj, ty: &str) -> Res<()> {
+        if ty == "error" && self.get_str(&Value::Obj(ev.clone()), "__noHandler")?.truthy() {
+            return Ok(());
+        }
         let prop = format!("on{ty}");
         let mut handler = if let Value::Obj(o) = current { self.get_obj(o, &Key::S(Rc::from(prop.as_str())), current)? } else { Value::Undefined };
         if handler.is_nullish() {

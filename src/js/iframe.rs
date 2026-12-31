@@ -198,6 +198,10 @@ impl Interp {
         self.dom.dirty = true;
         self.dom.version += 1;
         // custom elements, nested frames and scripts of the new document
+        let prev_base = self.dom.frame_base.clone();
+        if !url.starts_with("about:") {
+            self.dom.frame_base = Some(url.clone());
+        }
         self.ce_mark_tree(doc);
         self.frames_inserted(doc);
         let scripts: Vec<NodeId> = {
@@ -218,6 +222,7 @@ impl Interp {
             let _ = self.maybe_run_script(s);
             self.parsing_html_scripts_sync = prev;
         }
+        self.dom.frame_base = prev_base;
         if sync_load {
             let _ = self.frame_loaded(el, doc);
         } else {
@@ -254,6 +259,9 @@ impl Interp {
     /// Run `f` with the window of `doc` as the global object (for its scripts).
     pub fn with_frame_global<R>(&mut self, doc: NodeId, f: impl FnOnce(&mut Interp) -> R) -> R {
         let (Some(win), Some(env)) = (self.dom.child_windows.get(&doc).cloned(), self.dom.child_envs.get(&doc).cloned()) else { return f(self) };
+        let base = self.dom.frames.values().find(|f| f.doc == doc).map(|f| f.url.clone()).filter(|u| !u.starts_with("about:"));
+        let cur = self.dom.frame_base.clone();
+        let prev_base = core::mem::replace(&mut self.dom.frame_base, base.or(cur));
         let set_main = self.dom.main_global.is_none();
         if set_main {
             self.dom.main_global = Some(self.global.clone());
@@ -266,6 +274,7 @@ impl Interp {
         if set_main {
             self.dom.main_global = None;
         }
+        self.dom.frame_base = prev_base;
         r
     }
 

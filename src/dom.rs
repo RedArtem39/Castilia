@@ -266,6 +266,73 @@ impl Document {
         false
     }
 
+    /// A standalone copy of the document rooted at `root` (a child browsing context's document),
+    /// with its shadow trees, for rendering it on its own.
+    pub fn extract(&self, root: NodeId) -> Document {
+        let mut out = Document::new();
+        out.nodes.clear();
+        out.free.clear();
+        let mut map: alloc::collections::BTreeMap<NodeId, NodeId> = alloc::collections::BTreeMap::new();
+        out.root = out.push(NodeKind::Document, None);
+        map.insert(root, out.root);
+        let mut stack: Vec<(NodeId, NodeId)> = self.nodes[root].children.iter().rev().map(|&c| (c, out.root)).collect();
+        let mut hosts = Vec::new();
+        while let Some((src, parent)) = stack.pop() {
+            let n = out.push(self.nodes[src].kind.clone(), Some(parent));
+            map.insert(src, n);
+            if self.shadow_roots.contains_key(&src) {
+                hosts.push(src);
+            }
+            if let Some(v) = self.values.get(&src) {
+                out.values.insert(n, v.clone());
+            }
+            for &c in self.nodes[src].children.iter().rev() {
+                stack.push((c, n));
+            }
+        }
+        let mut i = 0;
+        while i < hosts.len() {
+            let h = hosts[i];
+            i += 1;
+            let sr = self.shadow_roots[&h];
+            let frag = out.push(NodeKind::Fragment, None);
+            out.attach_shadow(map[&h], frag, self.shadow_info.get(&sr).copied().unwrap_or_default());
+            if let Some(css) = self.adopted_css.get(&sr) {
+                out.adopted_css.insert(frag, css.clone());
+            }
+            let mut stack: Vec<(NodeId, NodeId)> = self.nodes[sr].children.iter().rev().map(|&c| (c, frag)).collect();
+            while let Some((src, parent)) = stack.pop() {
+                let n = out.push(self.nodes[src].kind.clone(), Some(parent));
+                map.insert(src, n);
+                if self.shadow_roots.contains_key(&src) {
+                    hosts.push(src);
+                }
+                for &c in self.nodes[src].children.iter().rev() {
+                    stack.push((c, n));
+                }
+            }
+        }
+        for (s, l) in &self.manual_slots {
+            if let Some(&ns) = map.get(s) {
+                out.manual_slots.insert(ns, l.iter().filter_map(|n| map.get(n).copied()).collect());
+            }
+        }
+        for (k, v) in &self.sheet_override {
+            if let Some(&nk) = map.get(k) {
+                out.sheet_override.insert(nk, v.clone());
+            }
+        }
+        if let Some(css) = self.adopted_css.get(&root) {
+            out.adopted_css.insert(out.root, css.clone());
+        }
+        let html = out.nodes[out.root].children.iter().copied().find(|&c| out.nodes[c].tag() == Some("html"));
+        let find = |t: &str| html.and_then(|h| out.nodes[h].children.iter().copied().find(|&c| out.nodes[c].tag() == Some(t)));
+        out.head = find("head").or(html).unwrap_or(out.root);
+        out.body = find("body").or(html).unwrap_or(out.root);
+        out.quirks = false;
+        out
+    }
+
     /// Make `root` (a fragment) the shadow root of `host`.
     pub fn attach_shadow(&mut self, host: NodeId, root: NodeId, info: ShadowInfo) {
         if let Some(old) = self.shadow_roots.insert(host, root) {

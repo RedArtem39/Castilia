@@ -1631,6 +1631,8 @@ pub struct ActiveRules<'a> {
     index: RuleIndex,
     /// Indexes of shadow tree rules, by shadow root.
     scoped: BTreeMap<usize, RuleIndex>,
+    /// User agent rules: they apply in every tree.
+    ua: RuleIndex,
     feature_values: Vec<&'a (String, String, String, Vec<u32>)>,
 }
 
@@ -1649,11 +1651,13 @@ impl<'a> ActiveRules<'a> {
         }
         let mut index = RuleIndex::default();
         let mut scoped: BTreeMap<usize, RuleIndex> = BTreeMap::new();
+        let mut ua = RuleIndex::default();
         for (i, rule) in rules.iter().enumerate() {
             let last = rule.selector.compounds.last().expect("selector has a compound");
             let i = i as u32;
             let index = match rule.scope {
                 Some(r) => scoped.entry(r).or_default(),
+                None if rule.origin == 0 => &mut ua,
                 None => &mut index,
             };
             if rule.selector.slotted.is_some() || !rule.selector.part.is_empty() {
@@ -1669,7 +1673,7 @@ impl<'a> ActiveRules<'a> {
             }
         }
         let feature_values = sheets.iter().flat_map(|s| s.font_feature_values.iter()).collect();
-        Self { rules, index, scoped, feature_values }
+        Self { rules, index, scoped, ua, feature_values }
     }
 
     fn index_for(&self, scope: usize) -> Option<&RuleIndex> {
@@ -1925,7 +1929,9 @@ fn compute_element(
     let own_depth;
     if m.shadow_roots.is_empty() && active.scoped.is_empty() {
         own_depth = 0;
-        for r in active.candidates(doc, id) {
+        let mut list = active.candidates_in(&active.ua, doc, id);
+        list.extend(active.candidates(doc, id));
+        for r in list {
             let rule = active.rules[r as usize];
             if rule.selector.slotted.is_some() || !rule.selector.part.is_empty() || !selector::matches_chain_in(doc, id, &rule.selector, selector::Ctx::default()) {
                 continue;
@@ -1963,6 +1969,13 @@ fn compute_element(
                 && let Some(k) = scope_key(m, h)
             {
                 roles.push((k, 3, h));
+            }
+        }
+        // user agent rules match in every tree
+        for r in active.candidates_in(&active.ua, m, id) {
+            let rule = active.rules[r as usize];
+            if rule.selector.slotted.is_none() && rule.selector.part.is_empty() && selector::matches_chain_in(m, id, &rule.selector, selector::Ctx::default()) {
+                push_rule(rule, 0, doc, id, ancestors, containers, &mut main, &mut before, &mut after, &mut placeholder);
             }
         }
         for (scope, role, anchor) in roles {

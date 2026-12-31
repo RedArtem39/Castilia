@@ -231,13 +231,13 @@ impl Interp {
                 match r {
                     Reaction::Upgrade(def) => {
                         if let Err(Ctl::Throw(e)) = self.upgrade(n, def) {
-                            self.report_error(&e);
+                            self.report_exception(&e);
                         }
                     }
                     Reaction::Callback(cb, args) => {
                         let w = self.wrap(n);
                         if let Err(Ctl::Throw(e)) = self.call(&cb, w, &args) {
-                            self.report_error(&e);
+                            self.report_exception(&e);
                         }
                     }
                 }
@@ -432,7 +432,7 @@ impl Interp {
                 self.dom.ce.is_value.insert(id, name);
                 self.set_state(id, CeState::Undefined, None);
                 if let Err(Ctl::Throw(e)) = self.upgrade(id, di) {
-                    self.report_error(&e);
+                    self.report_exception(&e);
                 }
                 Ok(id)
             }
@@ -446,7 +446,7 @@ impl Interp {
                 match checked {
                     Ok(id) => Ok(id),
                     Err(Ctl::Throw(e)) => {
-                        self.report_error(&e);
+                        self.report_exception(&e);
                         let id = self.dom()?.create_element(local);
                         record_owner(self, id);
                         self.set_state(id, CeState::Failed, None);
@@ -523,6 +523,37 @@ impl Interp {
         for x in found {
             let is = self.doc().and_then(|d| d.nodes[x].attribute("is").map(String::from));
             self.ce_init_element(x, is.as_deref());
+        }
+    }
+}
+
+impl Interp {
+    /// HTML "report the exception": `window.onerror(message, source, line, column, error)`, then an
+    /// `error` event at the window; logged when nothing handled it.
+    pub fn report_exception(&mut self, e: &Value) {
+        let msg = self.error_text(e);
+        let win = self.main_window();
+        let w = Value::Obj(win.clone());
+        let filename = Value::string(self.dom.base_url.clone());
+        let mut handled = false;
+        if let Ok(h) = self.get_str(&w, "onerror")
+            && h.as_obj().is_some_and(|o| o.is_callable())
+        {
+            let args = [Value::string(alloc::format!("Uncaught {msg}")), filename.clone(), Value::Num(0.0), Value::Num(0.0), e.clone()];
+            match self.call(&h, w.clone(), &args) {
+                Ok(Value::Bool(true)) => handled = true,
+                Ok(_) => {}
+                Err(Ctl::Throw(e2)) => self.report_error(&e2),
+                Err(_) => {}
+            }
+        }
+        let ev = self.make_event("error", "ErrorEvent", false, true, &[("message", Value::string(msg)), ("filename", filename), ("lineno", Value::Num(0.0)), ("colno", Value::Num(0.0)), ("error", e.clone())]);
+        self.define_data(&ev, Key::str("__noHandler"), Value::Bool(true), HIDDEN);
+        if let Ok(false) = self.dispatch_event_obj(&w, &ev) {
+            handled = true;
+        }
+        if !handled {
+            self.report_error(e);
         }
     }
 }
@@ -678,7 +709,7 @@ fn define(it: &mut Interp, c: &Call) -> Res {
         let disconnected = get_callback(it, &proto, "disconnectedCallback")?;
         let adopted = get_callback(it, &proto, "adoptedCallback")?;
         let attr_changed = get_callback(it, &proto, "attributeChangedCallback")?;
-        let connected_move = get_callback(it, &proto, "connectedMoveCallback")?;
+        let connected_move = None;
         let mut observed = Vec::new();
         if attr_changed.is_some() {
             let o = it.get_str(&ctor_v, "observedAttributes")?;
@@ -923,6 +954,21 @@ pub fn setup(it: &mut Interp) {
         Ok(Value::Undefined)
     });
     it.define_data(&g, Key::str("__setCustomStates"), Value::Obj(f), HIDDEN);
+    // `new Document()`: an empty document of its own
+    let dp = it.protos().document.clone();
+    it.make_ctor("Document", 0, |it, c| {
+        if c.new_target.is_none() {
+            return it.type_error("Failed to construct 'Document': Please use the 'new' operator.");
+        }
+        let id = it.dom()?.push(NodeKind::Document, None);
+        Ok(it.wrap(id))
+    }, &dp);
+    let g = it.global.clone();
+    let f = it.new_native("__emptyDocument", 0, |it, _| {
+        let id = it.dom()?.push(NodeKind::Document, None);
+        Ok(it.wrap(id))
+    });
+    it.define_data(&g, Key::str("__emptyDocument"), Value::Obj(f), HIDDEN);
     let _ = Rc::<str>::from("");
 }
 
@@ -977,6 +1023,56 @@ pub const CE_PRELUDE: &str = r#"
   function isShadowInclusiveDescendant(n, host) { let c = n; while (c) { if (c === host) return true; const r = c.getRootNode(); c = c.parentNode || (r && r.host) || null; if (c === n) break; } return false; }
   IP.checkValidity = function () { need(this); const ok = this.validity.valid; if (!ok && this.willValidate) { this.__target.dispatchEvent(new Event('invalid', { cancelable: true })); return false; } return true; };
   IP.reportValidity = function () { return this.checkValidity(); };
+  // ARIA reflection on Element (AriaMixin)
+  const EP = G.Element && G.Element.prototype;
+  if (EP) {
+    for (const k of aria) {
+      if (Object.getOwnPropertyDescriptor(EP, k)) continue;
+      const attr = k === 'role' ? 'role' : 'aria-' + k.slice(4).toLowerCase();
+      Object.defineProperty(EP, k, { configurable: true, enumerable: true, get() { return this.getAttribute(attr); }, set(v) { if (v === null) this.removeAttribute(attr); else this.setAttribute(attr, v); } });
+    }
+    const one = ['ariaActiveDescendantElement'];
+    const many = ['ariaControlsElements', 'ariaDescribedByElements', 'ariaDetailsElements', 'ariaErrorMessageElements', 'ariaFlowToElements', 'ariaLabelledByElements', 'ariaOwnsElements'];
+    const attrOf = (k) => 'aria-' + k.slice(4).replace(/Elements?$/, '').toLowerCase();
+    const store = new WeakMap();
+    for (const k of one.concat(many)) {
+      if (Object.getOwnPropertyDescriptor(EP, k)) continue;
+      const attr = attrOf(k);
+      const isMany = many.includes(k);
+      Object.defineProperty(EP, k, { configurable: true, enumerable: true,
+        get() {
+          const m = store.get(this); const set = m && m[k];
+          if (set !== undefined && set !== null) { const root = this.getRootNode(); const ok = (e) => { let r = e.getRootNode(); while (r) { if (r === root) return true; r = r.host ? r.host.getRootNode() : null; } return false; }; if (isMany) { const l = set.filter(ok); return l; } return ok(set) ? set : null; }
+          const v = this.getAttribute(attr); if (v === null) return null;
+          const root = this.getRootNode(); const find = (id) => (root.getElementById ? root.getElementById(id) : root.querySelector && root.querySelector('#' + CSS.escape(id)));
+          if (isMany) { const l = v.split(/\s+/).filter(Boolean).map(find).filter(Boolean); return l.length ? l : null; }
+          return find(v.trim()) || null;
+        },
+        set(v) {
+          let m = store.get(this); if (!m) { m = {}; store.set(this, m); }
+          if (v === null || v === undefined) { m[k] = null; this.removeAttribute(attr); return; }
+          m[k] = isMany ? Array.from(v) : v; this.setAttribute(attr, '');
+        } });
+    }
+  }
+  // document.implementation.createDocument / createDocumentType
+  const DP = G.Document && G.Document.prototype;
+  const implDesc = DP && Object.getOwnPropertyDescriptor(DP, 'implementation');
+  if (implDesc && implDesc.get) {
+    const cache = new WeakMap();
+    Object.defineProperty(DP, 'implementation', { configurable: true, enumerable: true, get() {
+      let o = cache.get(this); if (o) return o;
+      o = implDesc.get.call(this);
+      Object.defineProperty(o, 'createDocument', { configurable: true, writable: true, value: (ns, qname, doctype) => {
+        const d = G.__emptyDocument();
+        if (doctype) d.appendChild(doctype);
+        if (qname !== null && qname !== undefined && String(qname) !== '') d.appendChild(d.createElementNS(ns, String(qname)));
+        return d;
+      } });
+      cache.set(this, o);
+      return o;
+    } });
+  }
 })(globalThis);
 "#;
 

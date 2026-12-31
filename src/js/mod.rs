@@ -403,6 +403,11 @@ impl Runtime {
     }
 
     /// Fill the `NodeId -> [x, y, w, h]` table from hit regions.
+    /// Iframe elements with a child document: (element, document root).
+    pub fn frames(&self) -> Vec<(NodeId, NodeId)> {
+        self.interp.dom.frames.iter().map(|(&el, f)| (el, f.doc)).collect()
+    }
+
     pub fn rects_from_hits(document: &Document, hits: &[crate::layout::HitRegion]) -> BTreeMap<usize, [f32; 4]> {
         let mut r: BTreeMap<usize, [f32; 4]> = BTreeMap::new();
         let mut merge = |id: usize, x0: f32, y0: f32, x1: f32, y1: f32, r: &mut BTreeMap<usize, [f32; 4]>| {

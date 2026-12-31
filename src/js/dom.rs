@@ -135,6 +135,8 @@ pub struct DomState {
     pub main_global: Option<Obj>,
     /// `document.write` text of non-page documents between `open()` and `close()`.
     pub write_buffers: BTreeMap<NodeId, String>,
+    /// Base URL of the child document whose scripts or subframes are being processed.
+    pub frame_base: Option<String>,
     /// Cascade recomputations in this task and in total (both capped; stale styles are used beyond).
     pub style_recomputes: (u32, u32),
 }
@@ -187,6 +189,7 @@ impl Default for DomState {
             frame_ready: BTreeMap::new(),
             main_global: None,
             write_buffers: BTreeMap::new(),
+            frame_base: None,
             style_recomputes: (0, 0),
         }
     }
@@ -414,7 +417,7 @@ impl Interp {
     }
 
     pub fn url_resolve(&self, rel: &str) -> String {
-        let base = Url::parse(self.dom.doc_base.as_deref().unwrap_or(&self.dom.base_url), None);
+        let base = Url::parse(self.dom.frame_base.as_deref().or(self.dom.doc_base.as_deref()).unwrap_or(&self.dom.base_url), None);
         match Url::parse(rel, base.as_ref()) {
             Some(u) => u.href(),
             None => rel.to_string(),
@@ -442,6 +445,13 @@ impl Interp {
         }
         let old_doc = self.node_document(child);
         let new_doc = self.node_document(parent);
+        let doc = self.dom()?;
+        if old_parent.is_some() && doc.is_connected(child) && !doc.is_inclusive_ancestor(child, parent) {
+            // moving: the removal steps run first
+            doc.remove(child);
+            self.ce_removed(child);
+            self.frames_removed(child);
+        }
         let doc = self.dom()?;
         if !doc.insert_before(parent, child, before) {
             return Err(self.error_ctl("HierarchyRequestError", "The new child element contains the parent."));
