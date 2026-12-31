@@ -173,6 +173,8 @@ pub fn new_interp() -> Interp {
         tier: super::vm::Tier::Bytecode,
         vm_stats: Default::default(),
         class_recs: Vec::new(),
+        regex_cache: BTreeMap::new(),
+        regex_input: None,
         vm_frames: 0,
         max_frames: 10_000,
         max_task_allocs: 8_000_000,

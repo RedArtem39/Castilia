@@ -1898,10 +1898,32 @@ pub fn search(prog: &Program, input: &[u16], start: usize, sticky: bool) -> Opti
     if sticky {
         return match_at(prog, input, start);
     }
+    // what the pattern must start with, when that is a single fixed step
+    let first = prog.insts.get(1).filter(|_| !prog.backward.get(1).copied().unwrap_or(false));
+    let anchored = matches!(first, Some(Inst::Start(false)));
+    let lead = matches!(first, Some(Inst::Char(..) | Inst::Set(..) | Inst::Any(_)));
+    let mut m = Matcher { prog, input, caps: vec![NONE; prog.ncap * 2], regs: vec![NONE; prog.nreg], trail: Vec::new(), steps: 0 };
     let mut s = start;
     while s <= input.len() {
-        if let Some(r) = match_at(prog, input, s) {
-            return Some(r);
+        if anchored && s > 0 {
+            return None;
+        }
+        let try_here = !lead || matches!(m.read(s, false), Some((c, _)) if m.matches_one(first.unwrap(), c));
+        if try_here {
+            m.caps.iter_mut().for_each(|x| *x = NONE);
+            m.regs.iter_mut().for_each(|x| *x = NONE);
+            m.trail.clear();
+            if m.run(0, s).is_some() {
+                let mut out = Vec::with_capacity(prog.ncap);
+                for i in 0..prog.ncap {
+                    let (a, b) = (m.caps[2 * i], m.caps[2 * i + 1]);
+                    out.push(if a == NONE || b == NONE { None } else { Some((a, b)) });
+                }
+                return Some(out);
+            }
+            if m.steps > 50_000_000 {
+                return None;
+            }
         }
         // in unicode mode never start inside a surrogate pair
         s += 1;
@@ -1913,6 +1935,23 @@ pub fn search(prog: &Program, input: &[u16], start: usize, sticky: bool) -> Opti
 }
 
 pub fn make_data(source: &str, flags: &str) -> Result<RegexData, String> {
+    make_data_with(source, flags, None)
+}
+
+/// Like `make_data`, reusing (and filling) a cache of compiled programs.
+pub fn make_data_with(source: &str, flags: &str, cache: Option<&mut alloc::collections::BTreeMap<(Rc<str>, Rc<str>), Rc<Program>>>) -> Result<RegexData, String> {
+    if let Some(c) = cache {
+        let key: (Rc<str>, Rc<str>) = (Rc::from(source), Rc::from(flags));
+        if let Some(p) = c.get(&key) {
+            return Ok(RegexData { source: key.0, flags: key.1, prog: p.clone(), global: flags.contains('g'), sticky: flags.contains('y') });
+        }
+        let d = make_data(source, flags)?;
+        if c.len() >= 512 {
+            c.clear();
+        }
+        c.insert(key, d.prog.clone());
+        return Ok(d);
+    }
     for c in flags.chars() {
         if !"dgimsuvy".contains(c) || flags.matches(c).count() > 1 {
             return Err(format!("Invalid flags supplied to RegExp constructor '{flags}'"));

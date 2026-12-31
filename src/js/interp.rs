@@ -226,6 +226,10 @@ pub struct Interp {
     pub vm_stats: super::vm::VmStats,
     /// Per class evaluation: declared private names and the enclosing class.
     pub class_recs: Vec<(Vec<JsStr>, Option<usize>)>,
+    /// Compiled regular expressions by (source, flags); programs are immutable and shared.
+    pub regex_cache: BTreeMap<(JsStr, JsStr), Rc<super::regex::Program>>,
+    /// UTF-16 form of the last string a RegExp ran on (exec loops reuse it).
+    pub regex_input: Option<(JsStr, Rc<Vec<u16>>)>,
     /// Frames currently on VM loop stacks.
     pub vm_frames: usize,
     pub max_frames: usize,

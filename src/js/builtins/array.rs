@@ -5,6 +5,7 @@ use alloc::{format, vec};
 pub fn setup(it: &mut Interp) {
     let proto = it.protos().array.clone();
     let ctor = it.make_ctor("Array", 1, array_ctor, &proto);
+    it.protos.as_mut().expect("realm").extra.insert("ctor:Array", ctor.clone());
     it.def_method(&ctor, "isArray", 1, |_, c| Ok(Value::Bool(matches!(c.arg(0), Value::Obj(o) if o.is_array()))));
     it.def_method(&ctor, "of", 0, array_of);
     it.def_method(&ctor, "from", 1, array_from);
@@ -209,9 +210,10 @@ fn create_k(it: &mut Interp, o: &Obj, k: f64, v: Value) -> Res<()> {
     {
         let mut b = o.borrow_mut();
         let ext = b.extensible && b.elem_flags == ALL;
+        let no_props = b.props.len() == 0;
         if let Class::Array(a) = &mut b.class {
             let i = k as usize;
-            if ext && (i as f64) == k && i < a.len() && !is_hole(&a[i]) {
+            if ext && (i as f64) == k && i < a.len() && (!is_hole(&a[i]) || no_props) {
                 a[i] = v;
                 return Ok(());
             }
@@ -302,6 +304,11 @@ fn species_create(it: &mut Interp, o: &Obj, len: f64) -> Res<Obj> {
     }
     if ctor.is_undefined() {
         return array_create(it, len, None);
+    }
+    if let (Value::Obj(co), Some(ac)) = (&ctor, it.protos().extra.get("ctor:Array")) {
+        if co.ptr_eq(ac) {
+            return array_create(it, len, None);
+        }
     }
     if !super::binary::is_constructor(&ctor) {
         return it.type_error("object.constructor[Symbol.species] is not a constructor");

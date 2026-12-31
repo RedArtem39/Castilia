@@ -75,7 +75,7 @@ fn syntax(it: &mut Interp, pattern: &str, e: &str) -> Ctl {
 
 /// RegExpAlloc + RegExpInitialize with already-stringified pattern/flags.
 fn alloc_init(it: &mut Interp, proto: Obj, pattern: &str, flags: &str) -> Res<Obj> {
-    let data = regex::make_data(pattern, flags).map_err(|e| syntax(it, pattern, &e))?;
+    let data = regex::make_data_with(pattern, flags, Some(&mut it.regex_cache)).map_err(|e| syntax(it, pattern, &e))?;
     let o = it.alloc(Object::new(Some(proto), Class::RegExp(Box::new(data))));
     it.define_data(&o, Key::str("lastIndex"), Value::Num(0.0), WRITABLE);
     Ok(o)
@@ -96,7 +96,7 @@ fn regexp_create(it: &mut Interp, p: &Value, f: &str) -> Res<Value> {
 fn initialize(it: &mut Interp, o: &Obj, p: &Value, f: &Value) -> Res<()> {
     let ps: JsStr = if p.is_undefined() { Rc::from("") } else { it.to_str(p)? };
     let fs: JsStr = if f.is_undefined() { Rc::from("") } else { it.to_str(f)? };
-    let data = regex::make_data(&ps, &fs).map_err(|e| syntax(it, &ps, &e))?;
+    let data = regex::make_data_with(&ps, &fs, Some(&mut it.regex_cache)).map_err(|e| syntax(it, &ps, &e))?;
     o.borrow_mut().class = Class::RegExp(Box::new(data));
     set_last_index(it, &Value::Obj(o.clone()), 0.0)
 }
@@ -182,7 +182,27 @@ fn create_groups(it: &mut Interp, prog: &regex::Program, caps: &Caps, mk: &mut d
 }
 
 /// RegExpBuiltinExec(R, S).
+fn units_of(it: &mut Interp, s: &JsStr) -> Rc<Vec<u16>> {
+    if let Some((k, u)) = &it.regex_input {
+        if Rc::ptr_eq(k, s) {
+            return u.clone();
+        }
+    }
+    let u = Rc::new(to_u16(s));
+    it.regex_input = Some((s.clone(), u.clone()));
+    u
+}
+
 fn builtin_exec(it: &mut Interp, r: &Obj, s: &JsStr) -> Res {
+    let units = units_of(it, s);
+    match builtin_match(it, r, &units)? {
+        None => Ok(Value::Null),
+        Some((prog, flags, caps)) => Ok(build_result(it, &prog, &flags, &caps, &units, s)),
+    }
+}
+
+/// The matching half of RegExpBuiltinExec: lastIndex handling and the match itself.
+fn builtin_match(it: &mut Interp, r: &Obj, units: &[u16]) -> Res<Option<(Rc<regex::Program>, JsStr, Caps)>> {
     let rv = Value::Obj(r.clone());
     let li = it.get_v(&rv, &Key::str("lastIndex"))?;
     let mut last = to_length(it, &li)?;
@@ -194,30 +214,37 @@ fn builtin_exec(it: &mut Interp, r: &Obj, s: &JsStr) -> Res {
     if !global && !sticky {
         last = 0.0;
     }
-    let units = to_u16(s);
     if last > units.len() as f64 {
         if global || sticky {
             set_last_index(it, &rv, 0.0)?;
         }
-        return Ok(Value::Null);
+        return Ok(None);
     }
     let mut start = last as usize;
     if full_unicode && start > 0 && start < units.len() && (0xdc00..0xe000).contains(&units[start]) && (0xd800..0xdc00).contains(&units[start - 1]) {
         start -= 1;
     }
-    let caps = match regex::search(&prog, &units, start, sticky) {
+    let caps = match regex::search(&prog, units, start, sticky) {
         Some(c) => c,
         None => {
             if global || sticky {
                 set_last_index(it, &rv, 0.0)?;
             }
-            return Ok(Value::Null);
+            return Ok(None);
         }
     };
-    let (ms, me) = caps[0].unwrap();
+    let me = caps[0].unwrap().1;
     if global || sticky {
         set_last_index(it, &rv, me as f64)?;
     }
+    let _ = has_indices;
+    Ok(Some((prog, flags, caps)))
+}
+
+fn build_result(it: &mut Interp, prog: &regex::Program, flags: &str, caps: &Caps, units: &[u16], s: &JsStr) -> Value {
+    let has_indices = flags.contains('d');
+    let ms = caps[0].unwrap().0;
+    let caps = caps.clone();
     let items: Vec<Value> = caps.iter().map(|c| c.map_or(Value::Undefined, |(a, b)| units_str(&units[a..b]))).collect();
     let arr = it.new_array(items);
     let Value::Obj(ao) = &arr else { unreachable!() };
@@ -234,7 +261,38 @@ fn builtin_exec(it: &mut Interp, r: &Obj, s: &JsStr) -> Res {
         it.define_data(io, Key::str("groups"), g, ALL);
         it.define_data(ao, Key::str("indices"), ind, ALL);
     }
-    Ok(arr)
+    arr
+}
+
+fn is_intrinsic_exec(it: &Interp, f: &Value) -> bool {
+    matches!((f, it.protos().extra.get("RegExp.exec")), (Value::Obj(a), Some(b)) if a.ptr_eq(b))
+}
+
+/// RegExpExec reduced to "did it match" (exact when `exec` is the built-in one).
+fn regexp_test(it: &mut Interp, r: &Value, s: &JsStr) -> Res<bool> {
+    let exec = it.get_v(r, &Key::str("exec"))?;
+    if is_intrinsic_exec(it, &exec) {
+        if let Value::Obj(o) = r {
+            if is_regexp_obj(r) {
+                let units = units_of(it, s);
+                return Ok(builtin_match(it, o, &units)?.is_some());
+            }
+        }
+    }
+    if exec.as_obj().is_some_and(|o| o.is_callable()) {
+        let res = it.call(&exec, r.clone(), &[Value::Str(s.clone())])?;
+        if !matches!(res, Value::Obj(_) | Value::Null) {
+            return it.type_error("RegExp exec method returned something other than an Object or null");
+        }
+        return Ok(!matches!(res, Value::Null));
+    }
+    match r {
+        Value::Obj(o) if is_regexp_obj(r) => {
+            let units = units_of(it, s);
+            Ok(builtin_match(it, o, &units)?.is_some())
+        }
+        _ => it.type_error("RegExp.prototype.exec called on incompatible receiver"),
+    }
 }
 
 /// RegExpExec(R, S).
@@ -289,7 +347,7 @@ fn sym_match(it: &mut Interp, c: &Call) -> Res {
     }
     let full_unicode = flags.contains('u') || flags.contains('v');
     set_last_index(it, &rx, 0.0)?;
-    let units = to_u16(&s);
+    let units = units_of(it, &s);
     let mut out = Vec::new();
     loop {
         let result = regexp_exec(it, &rx, &s)?;
@@ -351,7 +409,7 @@ fn rsi_next(it: &mut Interp, c: &Call) -> Res {
     }
     let ms = result_str(it, &m, "0")?;
     if ms.is_empty() {
-        let units = to_u16(&s);
+        let units = units_of(it, &s);
         bump_if_empty(it, &r, &ms, &units, u.truthy())?;
     }
     Ok(it.make_iter_result(m, false))
@@ -435,7 +493,7 @@ fn get_substitution(it: &mut Interp, matched: &[u16], s: &[u16], position: usize
 fn sym_replace(it: &mut Interp, c: &Call) -> Res {
     let rx = this_obj(it, c, "[Symbol.replace]")?.clone();
     let s = it.to_str(&c.arg(0))?;
-    let units = to_u16(&s);
+    let units = units_of(it, &s);
     let len = units.len();
     let mut rep = c.arg(1);
     let functional = rep.as_obj().is_some_and(|o| o.is_callable());
@@ -523,6 +581,24 @@ fn sym_search(it: &mut Interp, c: &Call) -> Res {
     it.get_v(&result, &Key::str("index"))
 }
 
+/// True when `rx` is a fresh RegExp made by the intrinsic constructor whose `exec` is the
+/// built-in one as a plain data property, so calling the matcher directly is unobservable.
+fn pristine_exec(it: &mut Interp, ctor: &Value, rx: &Value) -> bool {
+    let (Value::Obj(c), Value::Obj(r)) = (ctor, rx) else { return false };
+    let Some(rc) = it.protos().extra.get("ctor:RegExp").cloned() else { return false };
+    if !c.ptr_eq(&rc) || !is_regexp_obj(rx) {
+        return false;
+    }
+    let proto = it.protos().regexp.clone();
+    let rb = r.borrow();
+    if rb.props.get(&Key::str("exec")).is_some() || !rb.proto.as_ref().is_some_and(|p| p.ptr_eq(&proto)) {
+        return false;
+    }
+    drop(rb);
+    let pe = proto.borrow().props.get(&Key::str("exec")).cloned();
+    matches!(pe, Some(Prop { slot: Slot::Data(f), .. }) if is_intrinsic_exec(it, &f))
+}
+
 fn sym_split(it: &mut Interp, c: &Call) -> Res {
     let rx = this_obj(it, c, "[Symbol.split]")?.clone();
     let s = it.to_str(&c.arg(0))?;
@@ -541,7 +617,7 @@ fn sym_split(it: &mut Interp, c: &Call) -> Res {
     if lim == 0 {
         return Ok(it.new_array(out));
     }
-    let units = to_u16(&s);
+    let units = units_of(it, &s);
     let size = units.len();
     if size == 0 {
         let z = regexp_exec(it, &splitter, &s)?;
@@ -551,6 +627,35 @@ fn sym_split(it: &mut Interp, c: &Call) -> Res {
         return Ok(it.new_array(vec![Value::Str(s)]));
     }
     let (mut p, mut q) = (0usize, 0usize);
+    if pristine_exec(it, &ctor, &splitter) {
+        let (prog, _, _) = regexp_data(&splitter).unwrap();
+        while q < size {
+            let Some(caps) = regex::search(&prog, &units, q, false) else { break };
+            let (ms, me) = caps[0].unwrap();
+            if ms >= size {
+                break;
+            }
+            let e = me.min(size);
+            if e == p {
+                q = advance(&units, ms, unicode);
+                continue;
+            }
+            out.push(units_str(&units[p..ms]));
+            if out.len() as u32 == lim {
+                return Ok(it.new_array(out));
+            }
+            p = e;
+            for cap in caps.iter().skip(1) {
+                out.push(cap.map_or(Value::Undefined, |(a, b)| units_str(&units[a..b])));
+                if out.len() as u32 == lim {
+                    return Ok(it.new_array(out));
+                }
+            }
+            q = p;
+        }
+        out.push(units_str(&units[p.min(size)..]));
+        return Ok(it.new_array(out));
+    }
     while q < size {
         set_last_index(it, &splitter, q as f64)?;
         let z = regexp_exec(it, &splitter, &s)?;
@@ -708,10 +813,15 @@ pub fn setup(it: &mut Interp) {
         let s = it.to_str(&c.arg(0))?;
         builtin_exec(it, &o, &s)
     });
+    if let Some(Prop { slot: Slot::Data(f @ Value::Obj(_)), .. }) = proto.borrow().props.get(&Key::str("exec")).cloned() {
+        if let Value::Obj(fo) = f {
+            it.protos.as_mut().expect("realm").extra.insert("RegExp.exec", fo);
+        }
+    }
     it.def_method(&proto, "test", 1, |it, c| {
         let r = this_obj(it, c, "test")?.clone();
         let s = it.to_str(&c.arg(0))?;
-        Ok(Value::Bool(!matches!(regexp_exec(it, &r, &s)?, Value::Null)))
+        Ok(Value::Bool(regexp_test(it, &r, &s)?))
     });
     it.def_method(&proto, "toString", 0, |it, c| {
         let r = this_obj(it, c, "toString")?.clone();
