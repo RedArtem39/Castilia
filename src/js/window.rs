@@ -186,6 +186,15 @@ pub fn setup(it: &mut Interp) {
         }
         Err(e) => it.logs.push(LogEntry { level: "error", text: format!("prelude parse error: {e}") }),
     }
+    match super::parser::parse_program(super::custom_elements::CE_PRELUDE, &mut it.interner, false) {
+        Ok(prog) => {
+            if let Err(Ctl::Throw(e)) = it.run_program(&prog) {
+                let t = it.error_text(&e);
+                it.logs.push(LogEntry { level: "error", text: format!("custom elements prelude failed: {t}") });
+            }
+        }
+        Err(e) => it.logs.push(LogEntry { level: "error", text: format!("custom elements prelude parse error: {e}") }),
+    }
 }
 
 fn url_object(it: &mut Interp, u: &Url) -> Value {
@@ -793,9 +802,22 @@ fn node_style(it: &mut Interp, id: usize) -> Option<Rc<crate::css::Style>> {
         return Some(s.clone());
     }
     let sheet = document_sheet(it)?;
-    let doc = it.dom().ok()?;
     let (w, h) = it.dom.viewport;
-    let style = Rc::new(crate::css::compute_node_style(doc, &sheet, crate::css::Viewport::new(w, h), id)?);
+    let style = if !it.dom().ok()?.shadow_roots.is_empty() {
+        let fresh = it.dom.composed_cache.as_ref().is_some_and(|c| c.0 == version);
+        if !fresh {
+            let doc = it.dom().ok()?;
+            let links = it.dom.style_sources.clone();
+            let c = crate::shadow::compose_with(doc, links.as_ref().map(|s| &s.0))?;
+            let sheet = if c.scoped.is_empty() { sheet.clone() } else { Rc::new(crate::css::with_scoped(&sheet, &c.scoped)) };
+            it.dom.composed_cache = Some((version, Rc::new((c.doc, sheet))));
+        }
+        let c = it.dom.composed_cache.as_ref()?.1.clone();
+        Rc::new(crate::css::compute_node_style(&c.0, &c.1, crate::css::Viewport::new(w, h), id)?)
+    } else {
+        let doc = it.dom().ok()?;
+        Rc::new(crate::css::compute_node_style(doc, &sheet, crate::css::Viewport::new(w, h), id)?)
+    };
     if it.dom.node_style_cache.1.len() < 4096 {
         it.dom.node_style_cache.1.insert(id, style.clone());
     }

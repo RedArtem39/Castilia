@@ -658,6 +658,19 @@ fn setup_class_list(it: &mut Interp, el: &Obj) {
         let id = it.this_node(c)?;
         Ok(token_list(it, id, "rel"))
     });
+    it.def_accessor(
+        el,
+        "part",
+        |it, c| {
+            let id = it.this_node(c)?;
+            Ok(token_list(it, id, "part"))
+        },
+        |it, c| {
+            let id = it.this_node(c)?;
+            let s = it.arg_str(c, 0)?;
+            it.dom_set_attr(id, "part", &s).map(|_| Value::Undefined)
+        },
+    );
 }
 
 fn tl_iter(it: &mut Interp, c: &Call, kind: u8) -> Res {
@@ -1724,6 +1737,24 @@ fn focusable(it: &mut Interp, id: NodeId) -> bool {
 
 impl Interp {
     pub fn focus_node(&mut self, id: NodeId) -> Res<()> {
+        // a shadow host with delegatesFocus hands focus to the first focusable element of its tree
+        let mut id = id;
+        let mut guard = 0;
+        while let Some(&sr) = self.dom()?.shadow_roots.get(&id) {
+            guard += 1;
+            if guard > 32 || !self.dom()?.shadow_info.get(&sr).is_some_and(|i| i.delegates_focus) {
+                break;
+            }
+            if let Some(f) = self.dom.focused
+                && super::shadow_dom::is_shadow_including_inclusive_ancestor(self.dom()?, id, f)
+                && f != id
+            {
+                return Ok(());
+            }
+            let cands = self.shadow_including_descendants(sr);
+            let Some(next) = cands.into_iter().skip(1).find(|&n| self.is_element(n) && (focusable(self, n) || self.dom().is_ok_and(|d| d.shadow_roots.get(&n).is_some_and(|r| d.shadow_info.get(r).is_some_and(|i| i.delegates_focus))))) else { return Ok(()) };
+            id = next;
+        }
         if self.dom.focused == Some(id) || !focusable(self, id) {
             return Ok(());
         }
@@ -1731,6 +1762,13 @@ impl Interp {
             self.blur_node(old)?;
         }
         self.dom.focused = Some(id);
+        if let Ok(d) = self.dom() {
+            let mut ui = d.ui.get();
+            ui.focus = Some(id);
+            d.ui.set(ui);
+        }
+        self.dom.dirty = true;
+        self.dom.version += 1;
         self.dom.focus_value = if matches!(self.tag_name(id).as_str(), "input" | "textarea") { Some(control_value(self, id)) } else { None };
         let t = self.wrap(id);
         let ev = self.make_event("focus", "FocusEvent", false, false, &[]);
@@ -1745,6 +1783,13 @@ impl Interp {
             return Ok(());
         }
         self.dom.focused = None;
+        if let Ok(d) = self.dom() {
+            let mut ui = d.ui.get();
+            ui.focus = None;
+            d.ui.set(ui);
+        }
+        self.dom.dirty = true;
+        self.dom.version += 1;
         let t = self.wrap(id);
         if let Some(old) = self.dom.focus_value.take() {
             if control_value(self, id) != old {
@@ -2178,65 +2223,6 @@ fn canvas_context(it: &mut Interp, id: NodeId) -> Value {
 // ---------------------------------------------------------------------------
 
 fn setup_custom_elements(it: &mut Interp) {
-    let ce = it.new_object();
-    let g = it.global.clone();
-    it.define_data(&g, Key::str("customElements"), Value::Obj(ce.clone()), HIDDEN);
-    it.def_method(&ce, "define", 2, |it, c| {
-        let name = it.arg_str(c, 0)?.to_ascii_lowercase();
-        let Value::Obj(ctor) = c.arg(1) else { return it.type_error("The constructor is not a constructor") };
-        if !name.contains('-') {
-            return Err(it.error_ctl("DOM:SyntaxError", &format!("'{name}' is not a valid custom element name")));
-        }
-        if it.custom_elements.iter().any(|(n, _)| *n == name) {
-            return Err(it.error_ctl("NotSupportedError", &format!("the name \"{name}\" has already been used with this registry")));
-        }
-        it.custom_elements.push((name.clone(), ctor.clone()));
-        // upgrade existing elements of the document, shadow trees included
-        if let Ok(d) = it.dom() {
-            let mut found = Vec::new();
-            let mut st = vec![d.root];
-            while let Some(n) = st.pop() {
-                if d.nodes[n].tag() == Some(name.as_str()) {
-                    found.push(n);
-                }
-                st.extend(d.nodes[n].children.iter().rev().copied());
-                if let Some(&sr) = d.shadow_roots.get(&n) {
-                    st.push(sr);
-                }
-            }
-            for n in found {
-                if it.upgraded.contains(&n) {
-                    continue;
-                }
-                it.upgrade_element(n, &ctor);
-                let w = it.wrap(n);
-                if let Ok(cb) = it.get_str(&w, "connectedCallback") {
-                    if cb.as_obj().is_some_and(|o| o.is_callable()) {
-                        if let Err(Ctl::Throw(e)) = it.call(&cb, w, &[]) {
-                            it.report_error(&e);
-                        }
-                    }
-                }
-            }
-        }
-        // settle whenDefined promises
-        let waiting: Vec<Obj> = {
-            let mut out = Vec::new();
-            it.when_defined.retain(|(n, p)| {
-                if *n == name {
-                    out.push(p.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            out
-        };
-        for p in waiting {
-            it.resolve_promise(&p, Value::Obj(ctor.clone()))?;
-        }
-        Ok(Value::Undefined)
-    });
     // DOMParser: a separate document (XML types are parsed with the HTML parser)
     let g = it.global.clone();
     let f = it.new_native("__parseDocument", 2, |it, c| {
@@ -2305,20 +2291,7 @@ fn setup_custom_elements(it: &mut Interp) {
         Ok(Value::Undefined)
     });
     it.define_data(&g, Key::str("__setAdoptedCss"), Value::Obj(f), HIDDEN);
-    it.def_method(&ce, "get", 1, |it, c| {
-        let name = it.arg_str(c, 0)?.to_ascii_lowercase();
-        Ok(it.custom_elements.iter().find(|(n, _)| *n == name).map_or(Value::Undefined, |(_, o)| Value::Obj(o.clone())))
-    });
-    it.def_method(&ce, "whenDefined", 1, |it, c| {
-        let name = it.arg_str(c, 0)?.to_ascii_lowercase();
-        if let Some(ctor) = it.custom_elements.iter().find(|(n, _)| *n == name).map(|(_, o)| o.clone()) {
-            return Ok(Value::Obj(it.promise_resolved(Value::Obj(ctor))?));
-        }
-        let p = it.new_promise();
-        it.when_defined.push((name, p.clone()));
-        Ok(Value::Obj(p))
-    });
-    it.def_method(&ce, "upgrade", 1, |_, _| Ok(Value::Undefined));
+
 }
 
 #[allow(dead_code)]

@@ -30,7 +30,20 @@ fn attach_declarative_shadow_roots(doc: &mut Document) {
         doc.nodes[frag].parent = None;
         doc.nodes[host].children.retain(|&c| c != id);
         doc.nodes[id].parent = None;
-        doc.shadow_roots.insert(host, frag);
+        let t = &doc.nodes[id];
+        let mode = t.attribute("shadowrootmode").unwrap_or("").to_ascii_lowercase();
+        if mode != "open" && mode != "closed" {
+            continue;
+        }
+        let info = crate::dom::ShadowInfo {
+            closed: mode == "closed",
+            delegates_focus: t.attribute("shadowrootdelegatesfocus").is_some(),
+            manual: t.attribute("shadowrootslotassignment").is_some_and(|v| v.eq_ignore_ascii_case("manual")),
+            clonable: t.attribute("shadowrootclonable").is_some(),
+            serializable: t.attribute("shadowrootserializable").is_some(),
+            declarative: true,
+        };
+        doc.attach_shadow(host, frag, info);
     }
 }
 
@@ -1291,6 +1304,10 @@ fn escape_attr(input: &str, out: &mut String) {
 }
 
 fn serialize_into(doc: &Document, id: NodeId, out: &mut String, depth: usize) {
+    serialize_with(doc, id, out, depth, None);
+}
+
+fn serialize_with(doc: &Document, id: NodeId, out: &mut String, depth: usize, shadows: Option<&dyn Fn(NodeId) -> bool>) {
     if depth > 400 {
         return;
     }
@@ -1313,7 +1330,7 @@ fn serialize_into(doc: &Document, id: NodeId, out: &mut String, depth: usize) {
         }
         NodeKind::Document | NodeKind::Fragment => {
             for &c in &doc.nodes[id].children {
-                serialize_into(doc, c, out, depth + 1);
+                serialize_with(doc, c, out, depth + 1, shadows);
             }
         }
         NodeKind::Element { tag, attributes } => {
@@ -1330,6 +1347,29 @@ fn serialize_into(doc: &Document, id: NodeId, out: &mut String, depth: usize) {
             if is_void(tag) {
                 return;
             }
+            if let Some(pred) = shadows
+                && let Some(&sr) = doc.shadow_roots.get(&id)
+                && pred(sr)
+            {
+                let info = doc.shadow_info.get(&sr).copied().unwrap_or_default();
+                out.push_str("<template shadowrootmode=\"");
+                out.push_str(if info.closed { "closed" } else { "open" });
+                out.push('"');
+                if info.delegates_focus {
+                    out.push_str(" shadowrootdelegatesfocus=\"\"");
+                }
+                if info.serializable {
+                    out.push_str(" shadowrootserializable=\"\"");
+                }
+                if info.clonable {
+                    out.push_str(" shadowrootclonable=\"\"");
+                }
+                out.push('>');
+                for &c in &doc.nodes[sr].children {
+                    serialize_with(doc, c, out, depth + 1, shadows);
+                }
+                out.push_str("</template>");
+            }
             for (i, &c) in doc.nodes[id].children.iter().enumerate() {
                 if i == 0
                     && matches!(tag.as_str(), "pre" | "textarea" | "listing")
@@ -1338,7 +1378,7 @@ fn serialize_into(doc: &Document, id: NodeId, out: &mut String, depth: usize) {
                 {
                     out.push('\n');
                 }
-                serialize_into(doc, c, out, depth + 1);
+                serialize_with(doc, c, out, depth + 1, shadows);
             }
             out.push_str("</");
             out.push_str(tag);
@@ -1352,6 +1392,60 @@ pub fn serialize_outer(doc: &Document, id: NodeId) -> String {
     let mut out = String::new();
     serialize_into(doc, id, &mut out, 0);
     out
+}
+
+/// `getHTML()`: like `innerHTML`, with the shadow roots `include` accepts as declarative templates.
+pub fn serialize_inner_with_shadows(doc: &Document, id: NodeId, include: &dyn Fn(NodeId) -> bool) -> String {
+    let mut out = String::new();
+    if let Some(&sr) = doc.shadow_roots.get(&id).filter(|_| doc.nodes[id].tag().is_some())
+        && include(sr)
+    {
+        // the element's own shadow root comes first
+        let mut tmp = String::new();
+        serialize_with(doc, id, &mut tmp, 0, Some(include));
+        let _ = sr;
+        let tag = doc.nodes[id].tag().unwrap_or("");
+        let open_end = tmp.find('>').map_or(0, |i| i + 1);
+        let close = alloc::format!("</{tag}>");
+        let inner = tmp[open_end..].strip_suffix(close.as_str()).unwrap_or(&tmp[open_end..]);
+        return inner.to_string();
+    }
+    for &c in &doc.nodes[id].children {
+        serialize_with(doc, c, &mut out, 0, Some(include));
+    }
+    out
+}
+
+/// Attach declarative shadow roots among the nodes created since `from` (`setHTMLUnsafe`).
+pub fn attach_declarative_from(doc: &mut Document, from: usize) {
+    for id in from..doc.nodes.len() {
+        if doc.nodes[id].tag() != Some("template") || doc.nodes[id].attribute("shadowrootmode").is_none() {
+            continue;
+        }
+        let Some(host) = doc.nodes[id].parent else { continue };
+        if !matches!(doc.nodes[host].kind, NodeKind::Element { .. }) || doc.shadow_roots.contains_key(&host) {
+            continue;
+        }
+        let mode = doc.nodes[id].attribute("shadowrootmode").unwrap_or("").to_ascii_lowercase();
+        if mode != "open" && mode != "closed" {
+            continue;
+        }
+        let Some(&frag) = doc.nodes[id].children.iter().find(|&&c| doc.nodes[c].kind == NodeKind::Fragment) else { continue };
+        let t = &doc.nodes[id];
+        let info = crate::dom::ShadowInfo {
+            closed: mode == "closed",
+            delegates_focus: t.attribute("shadowrootdelegatesfocus").is_some(),
+            manual: t.attribute("shadowrootslotassignment").is_some_and(|v| v.eq_ignore_ascii_case("manual")),
+            clonable: t.attribute("shadowrootclonable").is_some(),
+            serializable: t.attribute("shadowrootserializable").is_some(),
+            declarative: true,
+        };
+        doc.nodes[id].children.retain(|&c| c != frag);
+        doc.nodes[frag].parent = None;
+        doc.nodes[host].children.retain(|&c| c != id);
+        doc.nodes[id].parent = None;
+        doc.attach_shadow(host, frag, info);
+    }
 }
 
 /// `innerHTML` of a node.

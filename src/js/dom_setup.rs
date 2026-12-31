@@ -161,10 +161,11 @@ pub fn setup_all(it: &mut Interp) {
             _ => html_element.clone(),
         };
         let p = it.alloc(Object::new(Some(parent), Class::Plain));
-        it.make_ctor(ctor_name, 0, illegal, &p);
+        let f: NativeFn = if *key == "svg" { illegal } else { super::custom_elements::html_constructor };
+        it.make_ctor(ctor_name, 0, f, &p);
         it.protos.as_mut().unwrap().extra.insert(key, p);
     }
-    for extra in ["HTMLUnknownElement", "SVGSVGElement", "SVGGraphicsElement", "ShadowRoot", "CharacterData", "Attr", "NamedNodeMap", "DOMTokenList", "CSSStyleDeclaration", "Range", "Selection", "XMLDocument", "DocumentType", "CSSStyleSheet", "StyleSheet", "TreeWalker", "NodeIterator", "FormData_", "ValidityState", "File_", "XPathResult"] {
+    for extra in ["HTMLUnknownElement", "SVGSVGElement", "SVGGraphicsElement", "CharacterData", "Attr", "NamedNodeMap", "DOMTokenList", "CSSStyleDeclaration", "Range", "Selection", "XMLDocument", "DocumentType", "CSSStyleSheet", "StyleSheet", "TreeWalker", "NodeIterator", "FormData_", "ValidityState", "File_", "XPathResult"] {
         let p = it.new_object();
         it.make_ctor(extra, 0, illegal, &p);
     }
@@ -176,27 +177,13 @@ pub fn setup_all(it: &mut Interp) {
     setup_char_data(it, &text, &comment);
     setup_document(it, &document, &fragment);
     super::dom_extra::setup(it);
+    super::shadow_dom::setup(it);
+    super::custom_elements::setup(it);
+    super::iframe::setup(it);
 }
 
 fn html_element_ctor(it: &mut Interp, c: &Call) -> Res {
-    // used by `class X extends HTMLElement` through customElements.define
-    let Some(nt) = c.new_target.clone() else { return it.type_error("Illegal constructor") };
-    let tag = it.custom_elements.iter().find(|(_, ctor)| ctor.ptr_eq(&nt)).map(|(t, _)| t.clone());
-    let Some(tag) = tag else { return it.type_error("Illegal constructor: custom element not registered") };
-    // upgrading an existing element: `super()` returns that node
-    let id = match it.upgrade_target.take() {
-        Some(id) => id,
-        None => it.dom()?.create_element(&tag),
-    };
-    it.upgraded.insert(id);
-    let w = it.wrap(id);
-    if let Value::Obj(o) = &w {
-        let p = it.get_obj(&nt, &it.names.prototype.clone(), &Value::Obj(nt.clone()))?;
-        if let Value::Obj(p) = p {
-            o.borrow_mut().proto = Some(p);
-        }
-    }
-    Ok(w)
+    super::custom_elements::html_constructor(it, c)
 }
 
 fn node_kind(it: &mut Interp, id: NodeId) -> NodeKind {
@@ -391,6 +378,12 @@ fn setup_node(it: &mut Interp, p: &Obj) {
         let id = it.this_node(c)?;
         let deep = c.arg(0).truthy();
         let copy = it.dom()?.clone_node(id, deep);
+        let od = it.node_document(id);
+        let main = it.dom()?.root;
+        if od != main && it.dom()?.nodes[copy].kind != NodeKind::Document {
+            it.dom.owner.insert(copy, od);
+        }
+        it.ce_cloned(id, copy);
         Ok(it.wrap(copy))
     });
     it.def_method(p, "contains", 1, |it, c| {
@@ -1095,6 +1088,10 @@ fn setup_element(it: &mut Interp, p: &Obj) {
     });
 }
 
+pub fn is_svg_tag_pub(t: &str) -> bool {
+    is_svg_tag(t)
+}
+
 fn is_svg_tag(t: &str) -> bool {
     matches!(t, "circle" | "path" | "rect" | "g" | "line" | "polyline" | "polygon" | "ellipse" | "defs" | "use" | "symbol" | "text" | "tspan" | "lineargradient" | "radialgradient" | "stop" | "clippath" | "mask" | "pattern" | "foreignObject" | "image")
 }
@@ -1302,15 +1299,15 @@ fn setup_char_data(it: &mut Interp, text: &Obj, comment: &Obj) {
 // ---------------------------------------------------------------------------
 
 fn create_element(it: &mut Interp, tag: &str) -> Res<Value> {
+    let main = it.dom()?.root;
+    create_element_in(it, main, tag, None)
+}
+
+fn create_element_in(it: &mut Interp, doc: NodeId, tag: &str, is: Option<&str>) -> Res<Value> {
+    let main = it.dom()?.root;
+    // HTML documents lowercase the name; XML documents made by DOMParser keep it as given
     let tag = tag.to_ascii_lowercase();
-    if tag.contains('-') {
-        if let Some((_, ctor)) = it.custom_elements.iter().find(|(t, _)| *t == tag).cloned() {
-            // run the author's constructor (its `super()` creates the element)
-            return it.construct(&Value::Obj(ctor), &[], None);
-        }
-    }
-    let doc = it.dom()?;
-    let id = doc.create_element(&tag);
+    let id = it.ce_create_element(if doc == main { main } else { doc }, &tag, is)?;
     Ok(it.wrap(id))
 }
 
@@ -1409,7 +1406,15 @@ fn setup_document(it: &mut Interp, p: &Obj, fragment: &Obj) {
         if !valid_element_name(&t) {
             return Err(it.error_ctl("InvalidCharacterError", "The tag name provided is not a valid name."));
         }
-        create_element(it, &t)
+        let doc = this_doc(it, c)?;
+        let opts = c.arg(1);
+        let is = if matches!(opts, Value::Obj(_)) {
+            let v = it.get_str(&opts, "is")?;
+            if v.is_undefined() { None } else { Some(it.to_str(&v)?.to_string()) }
+        } else {
+            None
+        };
+        create_element_in(it, doc, &t, is.as_deref())
     });
     it.def_method(p, "createElementNS", 2, |it, c| {
         let t = it.arg_str(c, 1)?;
@@ -1466,9 +1471,33 @@ fn setup_document(it: &mut Interp, p: &Obj, fragment: &Obj) {
         let deep = c.arg(1).truthy();
         let src = if it.tag_name(id) == "template" { template_fragment(it, id)? } else { id };
         let copy = it.dom()?.clone_node(src, deep);
+        let doc = this_doc(it, c)?;
+        let main = it.dom()?.root;
+        if doc != main {
+            it.dom.owner.insert(copy, doc);
+        }
+        it.ce_cloned(src, copy);
         Ok(it.wrap(copy))
     });
-    it.def_method(p, "adoptNode", 1, |_, c| Ok(c.arg(0)));
+    it.def_method(p, "adoptNode", 1, |it, c| {
+        let id = it.node_id(&c.arg(0))?;
+        let d = it.dom()?;
+        if d.nodes[id].kind == NodeKind::Document {
+            return Err(it.error_ctl("NotSupportedError", "Failed to execute 'adoptNode' on 'Document': The node provided is a document, which may not be adopted."));
+        }
+        if d.is_shadow_root(id) {
+            return Err(it.error_ctl("HierarchyRequestError", "Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted."));
+        }
+        let doc = this_doc(it, c)?;
+        let old = it.node_document(id);
+        if it.dom()?.nodes[id].parent.is_some() {
+            it.dom_remove(id)?;
+        }
+        if old != doc {
+            it.adopt_into(id, old, doc);
+        }
+        Ok(c.arg(0))
+    });
     it.def_method(p, "getElementsByTagName", 1, |it, c| {
         let t = it.arg_str(c, 0)?.to_ascii_lowercase();
         let root = this_doc(it, c)?;
@@ -1548,16 +1577,41 @@ fn setup_document(it: &mut Interp, p: &Obj, fragment: &Obj) {
             Ok(Value::Undefined)
         },
     );
-    it.def_getter(p, "readyState", |it, _| Ok(Value::str(it.dom.ready_state)));
+    it.def_getter(p, "readyState", |it, c| {
+        let doc = this_doc(it, c)?;
+        let main = it.dom()?.root;
+        if doc != main {
+            return Ok(Value::str(it.dom.frame_ready.get(&doc).copied().unwrap_or("complete")));
+        }
+        Ok(Value::str(it.dom.ready_state))
+    });
     for n in ["URL", "documentURI"] {
         it.def_getter(p, n, |it, _| Ok(Value::string(it.dom.base_url.clone())));
     }
     it.def_getter(p, "domain", |it, _| Ok(Value::string(Url::parse(&it.dom.base_url, None).map(|u| u.host).unwrap_or_default())));
     it.def_getter(p, "referrer", |_, _| Ok(Value::str("")));
-    it.def_getter(p, "defaultView", |it, _| Ok(Value::Obj(it.global.clone())));
-    it.def_getter(p, "activeElement", |it, _| {
+    it.def_getter(p, "defaultView", |it, c| {
+        let doc = this_doc(it, c)?;
+        let main = it.dom()?.root;
+        if doc == main {
+            return Ok(Value::Obj(it.global.clone()));
+        }
+        Ok(it.dom.child_windows.get(&doc).map_or(Value::Null, |w| Value::Obj(w.clone())))
+    });
+    it.def_getter(p, "activeElement", |it, c| {
+        let doc = this_doc(it, c)?;
         let f = it.dom.focused.filter(|&f| it.dom().is_ok_and(|d| d.is_connected(f)));
-        let id = f.unwrap_or(it.dom()?.body);
+        let d = it.dom()?;
+        let main = d.root;
+        // retargeted to this document's tree
+        let id = match f {
+            Some(f) if super::shadow_dom::is_shadow_including_inclusive_ancestor(d, doc, f) => super::shadow_dom::retarget(d, f, doc),
+            _ if doc == main => d.body,
+            _ => {
+                let (_, _, b) = doc_parts(it, doc)?;
+                return Ok(opt_wrap(it, b));
+            }
+        };
         Ok(it.wrap(id))
     });
     it.def_getter(p, "hidden", |_, _| Ok(Value::Bool(false)));
@@ -1625,11 +1679,34 @@ fn setup_document(it: &mut Interp, p: &Obj, fragment: &Obj) {
     });
     it.def_method(p, "write", 1, |it, c| doc_write(it, c));
     it.def_method(p, "writeln", 1, |it, c| doc_write(it, c));
-    it.def_method(p, "open", 0, |it, c| Ok(c.this.clone()).and_then(|v| {
-        let _ = it;
-        Ok(v)
-    }));
-    it.def_method(p, "close", 0, |_, _| Ok(Value::Undefined));
+    it.def_method(p, "open", 0, |it, c| {
+        let doc = this_doc(it, c)?;
+        if doc != it.dom()?.root {
+            doc_open(it, doc)?;
+        }
+        Ok(c.this.clone())
+    });
+    it.def_method(p, "close", 0, |it, c| {
+        let doc = this_doc(it, c)?;
+        if let Some(text) = it.dom.write_buffers.remove(&doc) {
+            let parsed = crate::html::parse(&text);
+            let d = it.dom()?;
+            let kids = d.nodes[doc].children.clone();
+            for k in kids {
+                d.remove(k);
+            }
+            super::iframe::copy_parsed(d, &parsed, parsed.root, doc);
+            it.dom.dirty = true;
+            it.dom.version += 1;
+            let kids = it.dom()?.nodes[doc].children.clone();
+            it.note_children(doc, kids.clone(), Vec::new());
+            for k in kids {
+                it.after_insert(k)?;
+                it.ce_inserted(k);
+            }
+        }
+        Ok(Value::Undefined)
+    });
 }
 
 /// Parse `source` as a whole HTML document into a separate (parentless) Document node.
@@ -1658,6 +1735,16 @@ fn doc_write(it: &mut Interp, c: &Call) -> Res {
     for a in c.args {
         s.push_str(&it.to_str(a)?);
     }
+    let doc = this_doc(it, c)?;
+    if doc != it.dom()?.root {
+        if !it.dom.write_buffers.contains_key(&doc) {
+            doc_open(it, doc)?;
+        }
+        if let Some(b) = it.dom.write_buffers.get_mut(&doc) {
+            b.push_str(&s);
+        }
+        return Ok(Value::Undefined);
+    }
     let frag = it.dom()?.push(NodeKind::Fragment, None);
     let body = it.dom()?.body;
     let ctx = it.current_script.and_then(|cs| it.dom().ok().and_then(|d| d.nodes[cs].parent)).unwrap_or(body);
@@ -1674,37 +1761,20 @@ fn doc_write(it: &mut Interp, c: &Call) -> Res {
     Ok(Value::Undefined)
 }
 
+fn doc_open(it: &mut Interp, doc: NodeId) -> Res<()> {
+    let kids = it.dom()?.nodes[doc].children.clone();
+    for k in kids {
+        it.dom_remove(k)?;
+    }
+    it.dom.write_buffers.insert(doc, String::new());
+    Ok(())
+}
+
 impl Interp {
     /// Hook for custom element `attributeChangedCallback`.
     pub fn attribute_changed(&mut self, id: NodeId, name: &str, old: Option<String>) -> Res<()> {
-        let tag = self.tag_name(id);
-        if !tag.contains('-') {
-            return Ok(());
-        }
-        let Some((_, ctor)) = self.custom_elements.iter().find(|(t, _)| *t == tag).cloned() else { return Ok(()) };
-        let observed = self.get_str(&Value::Obj(ctor), "observedAttributes")?;
-        if observed.is_nullish() {
-            return Ok(());
-        }
-        let list = self.array_like_to_vec(&observed)?;
-        let mut hit = false;
-        for v in list {
-            if &*self.to_str(&v)? == name {
-                hit = true;
-            }
-        }
-        if !hit {
-            return Ok(());
-        }
-        let w = self.wrap(id);
-        let cb = self.get_str(&w, "attributeChangedCallback")?;
-        if cb.as_obj().is_some_and(|o| o.is_callable()) {
-            let new = self.attr(id, &name.to_ascii_lowercase()).map_or(Value::Null, Value::string);
-            let old = old.map_or(Value::Null, Value::string);
-            if let Err(Ctl::Throw(e)) = self.call(&cb, w, &[Value::str(name), old, new]) {
-                self.report_error(&e);
-            }
-        }
+        // custom element reactions are queued by `dom_set_attr` / `dom_remove_attr`
+        let _ = (id, name, old);
         Ok(())
     }
 
@@ -1738,38 +1808,10 @@ impl Interp {
 
     /// Run `connectedCallback`/`disconnectedCallback` for custom elements in the subtree of `id`.
     pub fn custom_element_callbacks(&mut self, id: NodeId, name: &str) {
-        if self.custom_elements.is_empty() {
-            return;
-        }
-        let mut stack = vec![id];
-        let mut found = Vec::new();
-        while let Some(n) = stack.pop() {
-            let Some(d) = self.doc() else { return };
-            if d.nodes[n].tag().is_some_and(|t| t.contains('-')) {
-                found.push(n);
-            }
-            stack.extend(d.nodes[n].children.iter().rev().copied());
-            if let Some(&sr) = d.shadow_roots.get(&n) {
-                stack.push(sr);
-            }
-        }
-        for n in found {
-            let tag = self.tag_name(n);
-            let Some(ctor) = self.custom_elements.iter().find(|(t, _)| *t == tag).map(|(_, c)| c.clone()) else {
-                continue;
-            };
-            // elements parsed or cloned before (or without) construction upgrade when they connect
-            if name == "connectedCallback" && !self.upgraded.contains(&n) {
-                self.upgrade_element(n, &ctor);
-            }
-            let w = self.wrap(n);
-            if let Ok(cb) = self.get_str(&w, name) {
-                if cb.as_obj().is_some_and(|o| o.is_callable()) {
-                    if let Err(Ctl::Throw(e)) = self.call(&cb, w, &[]) {
-                        self.report_error(&e);
-                    }
-                }
-            }
+        match name {
+            "connectedCallback" => self.ce_inserted(id),
+            "disconnectedCallback" => self.ce_removed(id),
+            _ => {}
         }
     }
 }

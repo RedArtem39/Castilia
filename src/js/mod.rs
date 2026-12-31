@@ -8,6 +8,9 @@ pub mod dom_extra;
 pub mod dom_setup;
 pub mod domgc;
 pub mod events;
+pub mod iframe;
+pub mod custom_elements;
+pub mod shadow_dom;
 pub mod gc;
 pub mod window;
 pub mod interp;
@@ -120,6 +123,12 @@ impl Runtime {
 
     fn with<R>(&mut self, doc: &mut Document, f: impl FnOnce(&mut interp::Interp) -> R) -> R {
         self.interp.doc = doc as *mut Document;
+        if !self.interp.dom.ce_doc_marked {
+            self.interp.dom.ce_doc_marked = true;
+            let root = doc.root;
+            self.interp.ce_mark_tree(root);
+            self.interp.frames_inserted(root);
+        }
         let r = f(&mut self.interp);
         self.interp.maybe_gc();
         self.interp.doc = core::ptr::null_mut();
@@ -395,6 +404,11 @@ impl Runtime {
     }
 
     /// Fill the `NodeId -> [x, y, w, h]` table from hit regions.
+    /// Iframe elements with a child document: (element, document root).
+    pub fn frames(&self) -> Vec<(NodeId, NodeId)> {
+        self.interp.dom.frames.iter().map(|(&el, f)| (el, f.doc)).collect()
+    }
+
     pub fn rects_from_hits(document: &Document, hits: &[crate::layout::HitRegion]) -> BTreeMap<usize, [f32; 4]> {
         let mut r: BTreeMap<usize, [f32; 4]> = BTreeMap::new();
         let mut merge = |id: usize, x0: f32, y0: f32, x1: f32, y1: f32, r: &mut BTreeMap<usize, [f32; 4]>| {

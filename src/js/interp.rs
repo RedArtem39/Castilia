@@ -689,7 +689,15 @@ impl Interp {
         match kind {
             Kind::Native(f) => {
                 let call = Call { this, args, callee: fo, new_target };
-                f(self, &call)
+                // [CEReactions]: reactions queued by a native DOM call run when it returns
+                if self.dom.ce.defs.is_empty() {
+                    f(self, &call)
+                } else {
+                    self.ce_enter();
+                    let r = f(self, &call);
+                    self.ce_leave();
+                    r
+                }
             }
             Kind::Closure(def, env, home, is_class, derived) => {
                 if is_class && new_target.is_none() {
@@ -892,7 +900,14 @@ impl Interp {
                     return Err(self.error_ctl("RangeError", "Maximum call stack size exceeded"));
                 }
                 let call = Call { this: Value::Undefined, args, callee: fo, new_target: Some(nt) };
+                let ce = !self.dom.ce.defs.is_empty();
+                if ce {
+                    self.ce_enter();
+                }
                 let r = nf(self, &call);
+                if ce {
+                    self.ce_leave();
+                }
                 self.depth -= 1;
                 r
             }
